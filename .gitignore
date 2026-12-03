@@ -20,3 +20,6 @@ __pycache__/
 *.log.1
 *.iml
 /backups/
+
+# 本地发布备份与源码快照（不进仓库）
+/archive/

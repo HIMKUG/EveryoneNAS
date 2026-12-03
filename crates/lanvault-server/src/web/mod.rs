@@ -29,7 +29,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use std::fs::{self, File};
-use std::io::Write;
 
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
@@ -51,7 +50,7 @@ use crate::auth::{
 };
 use crate::scrub::{BitRotAlertEvent, BitRotScrubber, ScrubReport};
 use crate::tls::LanConnectionInfo;
-use crate::vault::{unix_timestamp_secs, ExtraVolumeSpec, VaultStore};
+use crate::vault::{unix_timestamp_secs, write_durable_file, ExtraVolumeSpec, VaultStore};
 
 const WS_PING_INTERVAL_SECS: u64 = 15;
 const WS_PONG_TIMEOUT_SECS: u64 = 30;
@@ -71,7 +70,7 @@ const MAX_RENEW_CHALLENGES_PER_DEVICE: u32 = 8;
 const MAX_RENEW_CHALLENGES_ACTIVE_PER_DEVICE: usize = 4;
 const MAX_RENEW_REQUESTS_PER_IP: u32 = 30;
 const MAX_RENEW_RATE_ENTRIES: usize = 4096;
-pub const MAX_TRANSFER_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub use lanvault_core::MAX_TRANSFER_FILE_BYTES;
 pub const MAX_ACTIVE_TRANSFERS_PER_DEVICE: usize = 8;
 pub const MAX_ACTIVE_TRANSFERS_GLOBAL: usize = 32;
 pub const MAX_STAGING_BYTES_PER_DEVICE: u64 = 16 * 1024 * 1024 * 1024;
@@ -130,12 +129,12 @@ pub struct RenewChallengeEntry {
 }
 
 /// RAII guard tracking in-flight chunk writes for graceful restart draining.
-struct ActiveChunkWriteGuard {
+pub(crate) struct ActiveChunkWriteGuard {
     state: Arc<AppState>,
 }
 
 impl ActiveChunkWriteGuard {
-    fn new(state: Arc<AppState>) -> Self {
+    pub(crate) fn new(state: Arc<AppState>) -> Self {
         state.active_chunk_writes.fetch_add(1, Ordering::SeqCst);
         Self { state }
     }
@@ -355,8 +354,7 @@ impl AppState {
     /// 2. Broadcast `server_restarting` over WebSocket
     /// 3. Wait up to 3 seconds for in-flight chunk writes to flush
     /// 4. Run `PRAGMA wal_checkpoint(TRUNCATE)`
-    /// 5. Signal the host supervisor / service wrapper to restart
-    pub async fn execute_graceful_restart(self: Arc<Self>) {
+    pub async fn execute_graceful_restart(self: Arc<Self>) -> lanvault_core::Result<()> {
         self.accepting_tasks.store(false, Ordering::SeqCst);
         let _ = self.ws_tx.send(WsServerEvent::ServerRestarting {
             drain_secs: GRACEFUL_DRAIN_SECS,
@@ -366,18 +364,37 @@ impl AppState {
         while self.active_chunk_writes.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-
-        match self.db.wal_checkpoint_truncate() {
-            Ok(report) => info!(
-                busy = report.busy,
-                log_frames = report.log_frames,
-                checkpointed = report.checkpointed_frames,
-                "SQLite WAL checkpoint(TRUNCATE) completed prior to restart"
-            ),
-            Err(e) => warn!("SQLite WAL checkpoint failed during graceful restart: {e}"),
+        if self.active_chunk_writes.load(Ordering::SeqCst) > 0 {
+            // Remaining work is content-addressed and re-verified on restart, so it is not
+            // worth blocking (or failing) shutdown. Log it and continue to the checkpoint.
+            tracing::warn!(
+                pending = self.active_chunk_writes.load(Ordering::SeqCst),
+                "active writes did not drain within {GRACEFUL_DRAIN_SECS}s; continuing shutdown"
+            );
         }
 
-        self.restart_notify.notify_waiters();
+        let mut last_error = None;
+        for attempt in 1..=3 {
+            match self.db.wal_checkpoint_truncate() {
+                Ok(report) => {
+                    info!(
+                        attempt,
+                        log_frames = report.log_frames,
+                        checkpointed = report.checkpointed_frames,
+                        "SQLite WAL checkpoint(TRUNCATE) completed"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(attempt, %err, "SQLite WAL checkpoint failed during shutdown");
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            LanVaultError::InvalidState("SQLite WAL checkpoint did not run".into())
+        }))
     }
 }
 
@@ -402,7 +419,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/vaults/{vault_id}/chunks/{hash_hex}",
             get(handle_get_chunk)
-                .put(handle_put_chunk)
+                .merge(put(handle_put_chunk).layer(middleware::from_fn(limit_transfer_upload)))
                 .head(handle_probe_chunk)
                 .layer(DefaultBodyLimit::max(MAX_CHUNK_UPLOAD_BYTES)),
         )
@@ -435,7 +452,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/transfers/init", post(handle_transfer_init))
         .route(
             "/api/transfers/{transfer_id}/parts/{part_index}",
-            put(handle_transfer_part).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            put(handle_transfer_part)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+                .layer(middleware::from_fn(limit_transfer_upload)),
         )
         .route(
             "/api/transfers/{transfer_id}/status",
@@ -635,6 +654,30 @@ fn require_session_device(session: &SessionInfo, device_id: &str) -> Result<(), 
     }
 }
 
+// A stalled filesystem worker outlives a cancelled HTTP request. Bound those
+// workers separately so retries cannot accumulate bodies or unbounded disk jobs.
+static UPLOAD_REQUEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static UPLOAD_DISK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+fn upload_busy_response() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::RETRY_AFTER, "1")],
+        Json(serde_json::json!({ "error": "too_many_uploads" })),
+    )
+        .into_response()
+}
+
+async fn limit_transfer_upload(request: Request, next: Next) -> Response {
+    let Ok(_slot) = UPLOAD_REQUEST_SLOTS.try_acquire() else {
+        return upload_busy_response();
+    };
+    match tokio::time::timeout(Duration::from_secs(300), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
 async fn require_auth_middleware(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -659,10 +702,21 @@ fn unauthorized_response() -> Response {
 }
 
 fn map_domain_error(err: LanVaultError) -> Response {
+    if err.is_storage_full() {
+        warn!(error = %err, "storage is full");
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            Json(serde_json::json!({ "error": "storage_full" })),
+        )
+            .into_response();
+    }
     let status = match &err {
         LanVaultError::InvalidInput(_) => StatusCode::BAD_REQUEST,
         LanVaultError::NotFound(_) => StatusCode::NOT_FOUND,
         LanVaultError::QuotaExceeded { .. } => StatusCode::INSUFFICIENT_STORAGE,
+        LanVaultError::Io(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         LanVaultError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         LanVaultError::Auth(_) => StatusCode::UNAUTHORIZED,
         LanVaultError::InvalidState(_) => StatusCode::CONFLICT,
@@ -674,6 +728,7 @@ fn map_domain_error(err: LanVaultError) -> Response {
         | StatusCode::NOT_FOUND
         | StatusCode::CONFLICT
         | StatusCode::INSUFFICIENT_STORAGE
+        | StatusCode::SERVICE_UNAVAILABLE
         | StatusCode::UNAUTHORIZED
         | StatusCode::TOO_MANY_REQUESTS => err.to_string(),
         _ => {
@@ -845,6 +900,26 @@ fn default_snapshot_limit() -> usize {
 struct SnapshotFileQuery {
     vault_id: String,
     path: String,
+    start_chunk: Option<usize>,
+}
+
+fn download_chunk_position(start: Option<usize>, total: usize) -> lanvault_core::Result<usize> {
+    let start = start.unwrap_or(0);
+    if start > total {
+        return Err(LanVaultError::InvalidInput("start_chunk is out of range".into()));
+    }
+    Ok(start)
+}
+
+fn set_download_chunk_position(headers: &mut HeaderMap, start: usize, total: usize) {
+    headers.insert(
+        HeaderName::from_static("x-lanvault-start-chunk"),
+        HeaderValue::from(start as u64),
+    );
+    headers.insert(
+        HeaderName::from_static("x-lanvault-total-chunks"),
+        HeaderValue::from(total as u64),
+    );
 }
 
 #[derive(Debug, Serialize)]
@@ -879,6 +954,15 @@ pub struct SnapshotManifest {
     pub e2ee_enabled: bool,
     pub created_at: i64,
     pub files: Vec<SnapshotManifestFile>,
+}
+
+#[derive(Serialize)]
+struct SnapshotDiskManifest<'a> {
+    #[serde(flatten)]
+    manifest: &'a SnapshotManifest,
+    retention_tier: RetentionTier,
+    chunk_metadata: std::collections::BTreeMap<String, crate::RecoveryChunkMetadata>,
+    encoding_checksum_hex: String,
 }
 
 pub fn load_snapshot_manifest(
@@ -1156,10 +1240,7 @@ async fn handle_system_restart(
         )
             .into_response();
     }
-    let state_clone = Arc::clone(&state);
-    tokio::spawn(async move {
-        state_clone.execute_graceful_restart().await;
-    });
+    state.restart_notify.notify_one();
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
@@ -1277,9 +1358,13 @@ async fn handle_create_vault(
             "upload semaphore closed".to_string(),
         ));
     };
-    let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    let write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    if let Err(resp) = require_accepting_tasks(&state) {
+        return resp;
+    }
     let vault_store = Arc::clone(&state.vault_store);
     let join_res = tokio::task::spawn_blocking(move || {
+        let _write_guard = write_guard;
         vault_store.create_vault(
             req.name,
             req.mount_path,
@@ -1571,7 +1656,7 @@ async fn handle_put_chunk(
         )));
     }
 
-    let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    let write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
     if let Err(resp) = require_accepting_tasks(&state) {
         return resp;
     }
@@ -1581,7 +1666,12 @@ async fn handle_put_chunk(
     let vid = vault_id.clone();
 
     let comp_tag_owned = compression_tag.to_string();
+    let Ok(disk_slot) = UPLOAD_DISK_SLOTS.try_acquire() else {
+        return upload_busy_response();
+    };
     let join_res = tokio::task::spawn_blocking(move || {
+        let _disk_slot = disk_slot;
+        let _write_guard = write_guard;
         vault_store.put_chunk_with_compression(
             &vid,
             &expected_hash,
@@ -1791,7 +1881,10 @@ async fn handle_create_snapshot(
     }
     normalized_files.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
 
-    let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    let write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    if let Err(resp) = require_accepting_tasks(&state) {
+        return resp;
+    }
     let retention_tier = req.retention_tier.unwrap_or(RetentionTier::Daily);
     let rule_id = req.rule_id;
     let device_id = req.device_id;
@@ -1800,6 +1893,8 @@ async fn handle_create_snapshot(
     let vid = vault_id.clone();
 
     let join_res = tokio::task::spawn_blocking(move || -> lanvault_core::Result<SnapshotRecord> {
+        let _write_guard = write_guard;
+        let _retention_guard = vault_store.protect_chunk_references()?;
         let hashes: Vec<[u8; 32]> = unique_hashes.into_iter().collect();
         // Verify every referenced chunk before writing the manifest. A size-only check can
         // let same-size Bit-Rot corruption publish an unrecoverable snapshot.
@@ -1869,23 +1964,41 @@ async fn handle_create_snapshot(
                 files: normalized_files,
             };
 
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            let mut chunk_metadata = std::collections::BTreeMap::new();
+            for hash in &hashes {
+                let hash_hex = hex::encode(hash);
+                let (raw_size, compression) = db
+                    .get_chunk_encoding(&vid, hash)?
+                    .ok_or_else(|| LanVaultError::NotFound(format!("chunk {hash_hex}")))?;
+                // A legacy snapshot may have been recovered without encoding information.
+                if raw_size == 0 {
+                    return Err(LanVaultError::InvalidState(format!(
+                        "chunk {hash_hex} has no encoding metadata; refusing to write a manifest that cannot be restored"
+                    )));
+                }
+                chunk_metadata.insert(
+                    hash_hex,
+                    crate::RecoveryChunkMetadata { raw_size, compression },
+                );
+            }
+            let manifest_bytes = serde_json::to_vec_pretty(&SnapshotDiskManifest {
+                manifest: &manifest,
+                retention_tier,
+                encoding_checksum_hex: crate::snapshot_encoding_checksum(
+                    &manifest.snapshot_id,
+                    &manifest.root_tree_hash_hex,
+                    retention_tier,
+                    &chunk_metadata,
+                )?,
+                chunk_metadata,
+            })?;
             let mut manifest_paths = Vec::with_capacity(manifest_roots.len());
             let write_manifests = (|| -> lanvault_core::Result<()> {
                 for root_dir in &manifest_roots {
-                    let manifests_dir = root_dir.join("manifests");
-                    let staging_dir = root_dir.join("staging");
-                    fs::create_dir_all(&manifests_dir)?;
-                    fs::create_dir_all(&staging_dir)?;
-                    let tmp_path =
-                        staging_dir.join(format!("manifest.{}.tmp", uuid::Uuid::new_v4()));
-                    let final_path = manifests_dir.join(format!("{snapshot_id}.json"));
-                    {
-                        let mut file = File::create(&tmp_path)?;
-                        file.write_all(&manifest_bytes)?;
-                        file.sync_all()?;
-                    }
-                    fs::rename(&tmp_path, &final_path)?;
+                    let final_path = root_dir
+                        .join("manifests")
+                        .join(format!("{snapshot_id}.json"));
+                    write_durable_file(root_dir, &final_path, &manifest_bytes)?;
                     manifest_paths.push(final_path);
                 }
                 Ok(())
@@ -2010,11 +2123,16 @@ async fn handle_snapshot_file_download(
 
     match join_res {
         Ok(Ok((chunk_hashes, e2ee_enabled))) => {
+            let total = chunk_hashes.len();
+            let start = match download_chunk_position(query.start_chunk, total) {
+                Ok(start) => start,
+                Err(error) => return map_domain_error(error),
+            };
             let disposition = format!("attachment; filename=\"{filename}.lanvault-chunks\"");
             let stream_store = Arc::clone(&state.vault_store);
             let stream_vault_id = vault_id.clone();
             let chunk_stream = futures_util::stream::try_unfold(
-                (chunk_hashes.into_iter(), stream_store, stream_vault_id),
+                (chunk_hashes.into_iter().skip(start), stream_store, stream_vault_id),
                 |(mut iter, store, vid)| async move {
                     let Some(hash) = iter.next() else {
                         return Ok::<_, std::io::Error>(None);
@@ -2052,6 +2170,7 @@ async fn handle_snapshot_file_download(
                     ));
                 }
             };
+            set_download_chunk_position(resp.headers_mut(), start, total);
             resp.headers_mut().insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
@@ -2099,11 +2218,15 @@ async fn handle_scrub_trigger(
         return resp;
     }
 
-    let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    let write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    if let Err(resp) = require_accepting_tasks(&state) {
+        return resp;
+    }
     let state_clone = Arc::clone(&state);
     let vault_id = query.vault_id;
 
     let join_res = tokio::task::spawn_blocking(move || -> lanvault_core::Result<ScrubReport> {
+        let _write_guard = write_guard;
         let target_vault_ids: Vec<String> = match vault_id {
             Some(vid) => vec![vid],
             None => state_clone
@@ -3081,17 +3204,25 @@ struct TransferInitRequest {
     file_blake3_hex: String,
 }
 
+fn transfer_volume_offline() -> LanVaultError {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "transfer volume is offline").into()
+}
+
 fn resolve_transfer_dirs(
     state: &AppState,
 ) -> lanvault_core::Result<(std::path::PathBuf, std::path::PathBuf)> {
     let vaults = state.db.list_vaults()?;
     let base_root = if let Some(v) = vaults.first() {
-        let vols = state.vault_store.online_volumes(&v.vault_id)?;
-        if let Some(vol) = vols.first() {
-            std::path::PathBuf::from(&vol.mount_path)
-        } else {
-            std::env::temp_dir().join("everyonenas_transfers")
+        // Do not filter before taking the first member. Doing so silently
+        // redirects an in-flight transfer to another disk when its volume drops out.
+        let volume = state.db.list_vault_volumes(&v.vault_id)?
+            .into_iter().next().filter(|volume| volume.is_online)
+            .ok_or_else(transfer_volume_offline)?;
+        let root = PathBuf::from(volume.mount_path);
+        if !root.join("vault.meta.json").is_file() {
+            return Err(transfer_volume_offline());
         }
+        root
     } else {
         std::env::temp_dir().join("everyonenas_transfers")
     };
@@ -3099,6 +3230,8 @@ fn resolve_transfer_dirs(
     let received = base_root.join("received");
     std::fs::create_dir_all(&staging)?;
     std::fs::create_dir_all(&received)?;
+    #[cfg(unix)]
+    File::open(&base_root)?.sync_all()?;
     Ok((staging, received))
 }
 
@@ -3162,24 +3295,116 @@ fn expected_transfer_part_len(
     Some(chunk_size.min(total_size - offset))
 }
 
-fn is_disk_full_io_error(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::StorageFull
-        || matches!(err.raw_os_error(), Some(28) | Some(112))
+fn remove_transfer_staging(path: &StdPath) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn reset_transfer_staging(
+    db: &Database,
+    transfer_id: &str,
+    path: &StdPath,
+) -> lanvault_core::Result<()> {
+    db.reset_transfer_progress(transfer_id, unix_timestamp_secs())?;
+    remove_transfer_staging(path)?;
+    Ok(())
+}
+
+fn verify_transferred_file(
+    path: &StdPath,
+    total_size: u64,
+    expected_hash: &str,
+) -> lanvault_core::Result<bool> {
+    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() != total_size {
+        return Ok(false);
+    }
+    let actual = hex::encode(lanvault_core::blake3_hash_reader(&mut file)?);
+    if !actual.eq_ignore_ascii_case(expected_hash) {
+        return Ok(false);
+    }
+    file.sync_all()?;
+    Ok(true)
+}
+
+fn complete_received_transfer(
+    db: &Database,
+    record: &lanvault_core::TransferSessionRecord,
+    destination: &StdPath,
+    staging: &StdPath,
+) -> lanvault_core::Result<i64> {
+    let now = unix_timestamp_secs();
+    let peer_name = db
+        .get_trusted_peer(&record.owner_device_id)?
+        .map(|peer| peer.device_name)
+        .unwrap_or_else(|| "对端设备".to_string());
+    db.complete_transfer_session_with_history(
+        &record.transfer_id,
+        &destination.to_string_lossy(),
+        &record.filename,
+        &peer_name,
+        record.total_size,
+        now,
+    )?;
+    if let Err(error) = remove_transfer_staging(staging) {
+        warn!(%error, "failed to clean up committed transfer staging");
+    }
+    Ok(now)
+}
+
+fn transfer_init_response(
+    transfer_id: &str,
+    total_parts: u64,
+    received_parts: Vec<u64>,
+) -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "transfer_id": transfer_id,
+            "total_parts": total_parts,
+            "received_parts": received_parts,
+        })),
+    )
+        .into_response()
 }
 
 impl AppState {
     pub(crate) fn reclaim_expired_transfers(&self, now_secs: i64) -> lanvault_core::Result<()> {
-        // Run cleanup only when all transfer operations have released their locks.
-        let Ok(_locks) = self
-            .transfer_locks
-            .iter()
-            .map(|lock| lock.try_write())
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return Ok(());
-        };
         let (staging, _) = resolve_transfer_dirs(self)?;
-        self.db.prune_expired_transfer_sessions(now_secs)?;
+        for id in self.db.expired_transfer_session_ids(now_secs)? {
+            if let Ok(_guard) = transfer_lock(self, &id).try_write_owned() {
+                let staged_file = staging.join(format!("{id}.part"));
+                // Publishing can succeed just before a crash leaves the SQLite row
+                // active. Settle that receipt before forgetting an old reservation.
+                if let Some(record) = self.db.get_transfer_session_metadata(&id)? {
+                    if let Some(destination) = record.saved_path.as_deref().map(StdPath::new) {
+                        match verify_transferred_file(destination, record.total_size, &record.file_blake3) {
+                            Ok(true) => {
+                                crate::vault::sync_received_directory(destination)?;
+                                complete_received_transfer(&self.db, &record, destination, &staged_file)?;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                warn!(%error, "failed to recover an expired transfer reservation");
+                                continue;
+                            }
+                        }
+                    }
+                }
+                self.db.prune_expired_transfer_session(&id, now_secs)?;
+                if !self.db.is_active_transfer_session(&id)? {
+                    remove_transfer_staging(&staged_file)?;
+                }
+            }
+        }
         for entry in fs::read_dir(staging)? {
             let entry = entry?;
             let path = entry.path();
@@ -3191,8 +3416,10 @@ impl AppState {
             let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            if !self.db.is_active_transfer_session(id)? {
-                fs::remove_file(path)?;
+            if let Ok(_guard) = transfer_lock(self, id).try_write_owned() {
+                if !self.db.is_active_transfer_session(id)? {
+                    remove_transfer_staging(&path)?;
+                }
             }
         }
         Ok(())
@@ -3319,31 +3546,36 @@ async fn handle_transfer_init(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Resuming an already-active identical transfer for the same owner does not double-count budget.
-        if let Ok(Some(existing)) = state.db.get_transfer_session(&scoped_id) {
-            if existing.owner_device_id == owner_id
-                && existing.status == "active"
-                && (existing.expires_at > now || existing.saved_path.is_some())
-                && existing.total_size == req.total_size
-                && existing.chunk_size == req.chunk_size
-                && existing
-                    .file_blake3
-                    .eq_ignore_ascii_case(&req.file_blake3_hex)
+        let existing = match state.db.get_transfer_session(&scoped_id) {
+            Ok(existing) => existing,
+            Err(error) => return map_domain_error(error),
+        };
+        if let Some(existing) = existing {
+            if existing.owner_device_id != owner_id
+                || existing.filename != filename
+                || existing.total_size != req.total_size
+                || existing.chunk_size != req.chunk_size
+                || !existing.file_blake3.eq_ignore_ascii_case(&req.file_blake3_hex)
             {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "transfer_id": safe_tid,
-                        "total_parts": existing.total_parts,
-                        "received_parts": existing.received_parts,
-                    })),
-                )
-                    .into_response();
+                return map_domain_error(LanVaultError::InvalidState(
+                    "transfer ID already exists with different parameters".into(),
+                ));
+            }
+            if existing.status == "completed" {
+                return transfer_init_response(&safe_tid, total_parts, (0..total_parts).collect());
             }
             if existing.status == "active" {
-                return map_domain_error(LanVaultError::InvalidState(
-                    "transfer ID already exists with different parameters or expired".to_string(),
-                ));
+                if existing.saved_path.is_none() && existing.expires_at <= now {
+                    let reset = resolve_transfer_dirs(&state).and_then(|(staging, _)| {
+                        let path = staging.join(format!("{scoped_id}.part"));
+                        reset_transfer_staging(&state.db, &scoped_id, &path)
+                    });
+                    if let Err(error) = reset {
+                        return map_domain_error(error);
+                    }
+                    return transfer_init_response(&safe_tid, total_parts, Vec::new());
+                }
+                return transfer_init_response(&safe_tid, total_parts, existing.received_parts);
             }
         }
 
@@ -3415,18 +3647,14 @@ async fn handle_transfer_init(
             saved_path: None,
             created_at: now,
             updated_at: now,
-            expires_at: now + 86_400,
+            expires_at: now + lanvault_core::TRANSFER_IDLE_TIMEOUT_SECS,
         };
         match state.db.upsert_transfer_session(&rec) {
-            Ok(session_rec) => (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "transfer_id": safe_tid,
-                    "total_parts": session_rec.total_parts,
-                    "received_parts": session_rec.received_parts,
-                })),
-            )
-                .into_response(),
+            Ok(session_rec) => transfer_init_response(
+                &safe_tid,
+                session_rec.total_parts,
+                session_rec.received_parts,
+            ),
             Err(err) => map_domain_error(err),
         }
     })
@@ -3456,87 +3684,94 @@ async fn handle_transfer_part(
         Err(err) => return map_domain_error(err),
     };
     let scoped_id = scoped_transfer_id(&owner_id, &safe_tid);
-    let part_read_guard = transfer_lock(&state, &scoped_id).read_owned().await;
+    let part_guard = transfer_lock(&state, &scoped_id).write_owned().await;
     let write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
     if let Err(response) = require_accepting_tasks(&state) {
         return response;
     }
 
-    let session_rec = match state.db.get_transfer_session_metadata(&scoped_id) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return map_domain_error(LanVaultError::NotFound(format!("transfer {safe_tid}")))
-        }
-        Err(err) => return map_domain_error(err),
+    let Ok(disk_slot) = UPLOAD_DISK_SLOTS.try_acquire() else {
+        return upload_busy_response();
     };
-    if session_rec.owner_device_id != owner_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "forbidden" })),
-        )
-            .into_response();
-    }
-    if session_rec.status != "active"
-        || session_rec.saved_path.is_some()
-        || session_rec.expires_at <= unix_timestamp_secs()
-    {
-        return map_domain_error(LanVaultError::InvalidState(
-            "transfer session is not active".to_string(),
-        ));
-    }
-    let Some(expected_len) = expected_transfer_part_len(
-        session_rec.total_size,
-        session_rec.chunk_size,
-        session_rec.total_parts,
-        part_index,
-    ) else {
-        return map_domain_error(LanVaultError::InvalidInput(
-            "part_index out of range".to_string(),
-        ));
-    };
-    if (body.len() as u64) != expected_len {
-        return map_domain_error(LanVaultError::InvalidInput(format!(
-            "part {part_index} size mismatch: expected {expected_len} bytes, got {} bytes",
-            body.len()
-        )));
-    }
-    if let Some(expected_hex) = headers
-        .get("x-lanvault-part-blake3")
-        .and_then(|v| v.to_str().ok())
-    {
-        let actual_hex = hex::encode(lanvault_core::blake3_hash(&body));
-        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
-            return map_domain_error(LanVaultError::InvalidInput(
-                "part blake3 checksum mismatch".to_string(),
-            ));
-        }
-    }
-
-    let (staging_dir, _) = match resolve_transfer_dirs(&state) {
-        Ok(dirs) => dirs,
-        Err(err) => return map_domain_error(err),
-    };
-    let part_path = staging_dir.join(format!("{}.part", session_rec.transfer_id));
-    let offset = part_index.saturating_mul(session_rec.chunk_size);
-    let body_vec = body.to_vec();
-    let part_len = body_vec.len() as u64;
-
     let write_res = tokio::task::spawn_blocking(move || -> lanvault_core::Result<()> {
-        use std::io::{Seek, SeekFrom, Write};
-        let _part_read_guard = part_read_guard;
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let _disk_slot = disk_slot;
+        let _part_guard = part_guard;
         let _write_guard = write_guard;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&part_path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&body_vec)?;
-        state.db.mark_transfer_part_received(
-            &session_rec.transfer_id,
+        let session_rec = state
+            .db
+            .get_transfer_session_metadata(&scoped_id)?
+            .ok_or_else(|| LanVaultError::NotFound(format!("transfer {safe_tid}")))?;
+        if session_rec.owner_device_id != owner_id {
+            return Err(LanVaultError::Auth("transfer belongs to another device".into()));
+        }
+        if session_rec.status != "active" || session_rec.saved_path.is_some()
+            || session_rec.expires_at <= unix_timestamp_secs()
+        {
+            return Err(LanVaultError::InvalidState("transfer session is not active".into()));
+        }
+        let part_len = expected_transfer_part_len(
+            session_rec.total_size,
+            session_rec.chunk_size,
+            session_rec.total_parts,
             part_index,
-            part_len,
-            unix_timestamp_secs(),
-        )?;
+        )
+        .ok_or_else(|| LanVaultError::InvalidInput("part_index out of range".into()))?;
+        if body.len() as u64 != part_len {
+            return Err(LanVaultError::InvalidInput(format!(
+                "part {part_index} size mismatch: expected {part_len}, got {}",
+                body.len()
+            )));
+        }
+
+        let part_hash = lanvault_core::blake3_hash(&body);
+        if let Some(expected) = headers.get("x-lanvault-part-blake3") {
+            if !expected.to_str().is_ok_and(|expected| {
+                hex::encode(part_hash).eq_ignore_ascii_case(expected)
+            }) {
+                return Err(LanVaultError::InvalidInput("part blake3 checksum mismatch".into()));
+            }
+        }
+
+        let (staging, _) = resolve_transfer_dirs(&state)?;
+        let path = staging.join(format!("{scoped_id}.part"));
+        let offset = part_index * session_rec.chunk_size;
+        let recorded = state.db.has_transfer_part(&scoped_id, part_index)?;
+        if recorded {
+            let mut file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    reset_transfer_staging(&state.db, &scoped_id, &path)?;
+                    return Err(LanVaultError::InvalidState(lanvault_core::TRANSFER_STAGING_RESET.into()));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if file.metadata()?.len() < offset + part_len {
+                drop(file);
+                reset_transfer_staging(&state.db, &scoped_id, &path)?;
+                return Err(LanVaultError::InvalidState(lanvault_core::TRANSFER_STAGING_RESET.into()));
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            if lanvault_core::blake3_hash_reader(&mut file.take(part_len))? != part_hash {
+                return Err(LanVaultError::InvalidState(
+                    "part already received with different contents".into(),
+                ));
+            }
+            return Ok(());
+        }
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        File::open(&staging)?.sync_all()?;
+        state.db.mark_transfer_part_received(&scoped_id, part_index, part_len, unix_timestamp_secs())?;
         state.transfer_bytes.fetch_add(part_len, Ordering::Relaxed);
         Ok(())
     })
@@ -3548,15 +3783,22 @@ async fn handle_transfer_part(
             Json(serde_json::json!({ "ok": true, "part_index": part_index })),
         )
             .into_response(),
-        Ok(Err(LanVaultError::Io(ref err))) if is_disk_full_io_error(err) => {
-            map_domain_error(LanVaultError::QuotaExceeded {
-                required: part_len,
-                available: 0,
-            })
-        }
-        Ok(Err(err)) => map_domain_error(err),
-        Err(err) => internal_error(format!("transfer part write failed: {err}")),
+        Ok(Err(error)) => map_transfer_error(error),
+        Err(error) => internal_error(format!("transfer part write failed: {error}")),
     }
+}
+
+fn map_transfer_error(error: LanVaultError) -> Response {
+    if matches!(&error, LanVaultError::InvalidState(reason)
+        if reason == lanvault_core::TRANSFER_STAGING_RESET)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": lanvault_core::TRANSFER_STAGING_RESET })),
+        )
+            .into_response();
+    }
+    map_domain_error(error)
 }
 
 async fn handle_transfer_status(
@@ -3674,56 +3916,27 @@ async fn handle_transfer_commit(
     let event_filename = filename.clone();
     let state_for_commit = Arc::clone(&state);
     let commit_res = tokio::task::spawn_blocking(move || -> lanvault_core::Result<(PathBuf, i64)> {
-        use std::io::Read;
         let _commit_write_guard = commit_write_guard;
         let _write_guard = write_guard;
+        let db = &state_for_commit.db;
         let mut dest = session_rec.saved_path.as_deref().map(PathBuf::from);
-        let recovers_published = dest.is_some() && !part_path.try_exists()?;
-        let verify_path = if recovers_published {
-            dest.as_deref().expect("published transfer has a destination")
-        } else {
-            part_path.as_path()
-        };
-        let (actual_len, actual_hash) = {
-            let file = if total_size == 0 && !recovers_published && !verify_path.try_exists()? {
-                std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .read(true)
-                    .write(true)
-                    .open(verify_path)?
-            } else {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(verify_path)?
-            };
-            file.sync_all()?;
-            let actual_len = file.metadata()?.len();
-            let mut reader = std::io::BufReader::new(file);
-            let mut hasher = blake3::Hasher::new();
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
+        let mut published = false;
+        if let Some(path) = dest.as_deref() {
+            published = verify_transferred_file(path, total_size, &expected_hash)?;
+            if !published {
+                db.release_transfer_destination(&session_rec.transfer_id, &path.to_string_lossy())?;
+                dest = None;
             }
-            (actual_len, hasher.finalize().to_hex().to_string())
-        };
-        if actual_len != total_size {
-            return Err(LanVaultError::InvalidState(format!(
-                "transfer file size mismatch: expected {total_size} bytes, actual {actual_len} bytes"
-            )));
         }
-        if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
-            return Err(LanVaultError::CorruptedChunk { hash: expected_hash });
+        if !published && !verify_transferred_file(&part_path, total_size, &expected_hash)? {
+            reset_transfer_staging(db, &session_rec.transfer_id, &part_path)?;
+            return Err(LanVaultError::InvalidState(lanvault_core::TRANSFER_STAGING_RESET.into()));
         }
+
         let _budget_guard = state_for_commit
             .transfer_budget_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let db = &state_for_commit.db;
         if dest.is_none() {
             let reserved = db.reserved_transfer_destinations()?;
             let target = allocate_unique_received_path(&received_dir, &filename, &reserved);
@@ -3731,32 +3944,12 @@ async fn handle_transfer_commit(
             dest = Some(target);
         }
         let dest = dest.expect("transfer destination is reserved");
-        if !recovers_published {
-            let publication = if dest.try_exists()? {
-                Err(std::io::ErrorKind::AlreadyExists.into())
-            } else {
-                fs::rename(&part_path, &dest)
-            };
-            if let Err(error) = publication {
-                if part_path.try_exists()? {
-                    db.release_transfer_destination(&session_rec.transfer_id, &dest.to_string_lossy())?;
-                }
-                return Err(error.into());
-            }
+        if published {
+            crate::vault::sync_received_directory(&dest)?;
+        } else {
+            crate::vault::publish_received_file(&part_path, &dest)?;
         }
-        let now = unix_timestamp_secs();
-        let peer_label = db
-            .get_trusted_peer(&owner_id)?
-            .map(|peer| peer.device_name)
-            .unwrap_or_else(|| "对端设备".to_string());
-        db.complete_transfer_session_with_history(
-            &session_rec.transfer_id,
-            &dest.to_string_lossy(),
-            &filename,
-            &peer_label,
-            total_size,
-            now,
-        )?;
+        let now = complete_received_transfer(db, &session_rec, &dest, &part_path)?;
         Ok((dest, now))
     })
     .await;
@@ -3781,13 +3974,7 @@ async fn handle_transfer_commit(
             )
                 .into_response()
         }
-        Ok(Err(LanVaultError::Io(ref io_err))) if is_disk_full_io_error(io_err) => {
-            map_domain_error(LanVaultError::QuotaExceeded {
-                required: total_size,
-                available: 0,
-            })
-        }
-        Ok(Err(err)) => map_domain_error(err),
+        Ok(Err(err)) => map_transfer_error(err),
         Err(err) => internal_error(format!("transfer commit task failed: {err}")),
     }
 }
@@ -4608,8 +4795,9 @@ mod batch_security_tests {
             .reserve_transfer_destination(&scoped_id, &dest.to_string_lossy())
             .expect("persist publication");
         state
-            .reclaim_expired_transfers(now)
-            .expect("cleanup preserves pending publication");
+            .reclaim_expired_transfers(now + 3 * 86_400)
+            .expect("cleanup completes a publication that outlived its reservation");
+        assert_eq!(state.db.get_transfer_session(&scoped_id).unwrap().unwrap().status, "completed");
         for _ in 0..2 {
             let response = handle_transfer_commit(
                 State(Arc::clone(&state)),
@@ -4630,6 +4818,59 @@ mod batch_security_tests {
             received_usage(&received).expect("retained usage"),
             (1, contents.len() as u64)
         );
+    }
+
+    #[tokio::test]
+    async fn transfer_replays_parts_recovers_lost_staging_and_publishes_once() {
+        let (state, _dir) = make_test_state();
+        let transfer_id = "transfer-replay";
+        let session = || Extension(SessionInfo { is_admin: true, device_id: None });
+        let init = || handle_transfer_init(
+            State(Arc::clone(&state)),
+            session(),
+            Json(TransferInitRequest {
+                transfer_id: transfer_id.into(),
+                filename: "sample.bin".into(),
+                total_size: 6,
+                chunk_size: 3,
+                file_blake3_hex: hex::encode(blake3_hash(b"abcdef")),
+            }),
+        );
+        let put = |index, bytes: &'static [u8]| handle_transfer_part(
+            State(Arc::clone(&state)),
+            session(),
+            Path((transfer_id.into(), index)),
+            HeaderMap::new(),
+            Bytes::from_static(bytes),
+        );
+        let commit = || handle_transfer_commit(
+            State(Arc::clone(&state)), session(), Path(transfer_id.into()),
+        );
+
+        assert_eq!(init().await.status(), StatusCode::OK);
+        assert_eq!(put(1, b"def").await.status(), StatusCode::OK);
+        assert_eq!(put(1, b"def").await.status(), StatusCode::OK);
+        assert_eq!(put(1, b"xyz").await.status(), StatusCode::CONFLICT);
+        assert_eq!(state.transfer_bytes.load(Ordering::Relaxed), 3);
+        assert_eq!(put(0, b"abc").await.status(), StatusCode::OK);
+
+        // Simulate a disk/older process losing staged bytes while SQLite still lists both parts.
+        let (staging, received) = resolve_transfer_dirs(&state).unwrap();
+        let scoped = scoped_transfer_id("__admin__", transfer_id);
+        fs::write(staging.join(format!("{scoped}.part")), b"abc\0\0\0").unwrap();
+        assert_eq!(commit().await.status(), StatusCode::CONFLICT);
+        assert!(state.db.get_transfer_session(&scoped).unwrap().unwrap().received_parts.is_empty());
+
+        assert_eq!(init().await.status(), StatusCode::OK);
+        assert_eq!(put(1, b"def").await.status(), StatusCode::OK);
+        assert_eq!(put(0, b"abc").await.status(), StatusCode::OK);
+        assert_eq!(commit().await.status(), StatusCode::OK);
+        state.reclaim_expired_transfers(unix_timestamp_secs() + 3 * 86_400).unwrap();
+        assert_eq!(init().await.status(), StatusCode::OK);
+        assert_eq!(commit().await.status(), StatusCode::OK);
+        assert_eq!(fs::read(received.join("sample.bin")).unwrap(), b"abcdef");
+        assert_eq!(received_usage(&received).unwrap(), (1, 6));
+        assert_eq!(state.db.list_transfer_records(10).unwrap().len(), 1);
     }
 
     #[test]

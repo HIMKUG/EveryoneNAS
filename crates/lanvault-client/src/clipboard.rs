@@ -326,6 +326,54 @@ fn sanitize_received_filename(raw: &str) -> Result<String, ClientError> {
 }
 
 /// 工业级流式分片直传客户端（突破 5 MiB JSON 限制，支持任意大文件 + 断点续传 + 分片 BLAKE3 校验）。
+const TRANSFER_PART_SIZE: u64 = 2 * 1024 * 1024;
+
+struct PreparedTransfer {
+    filename: String,
+    size: u64,
+    hash: String,
+    part_hashes: Vec<[u8; 32]>,
+}
+
+impl PreparedTransfer {
+    fn read(path: &Path) -> Result<Self, ClientError> {
+        use std::io::Read;
+
+        let mut file = std::fs::File::open(path)?;
+        let before = file.metadata()?;
+        if !before.is_file() || before.len() > lanvault_core::MAX_TRANSFER_FILE_BYTES {
+            return Err(ClientError::InvalidInput(
+                "quick transfer requires a regular file no larger than 16 GiB".into(),
+            ));
+        }
+
+        let size = before.len();
+        let part_size = TRANSFER_PART_SIZE as usize;
+        let mut buffer = vec![0; part_size];
+        let mut hasher = lanvault_core::Blake3Hasher::new();
+        let mut part_hashes = Vec::new();
+        for i in 0..size.div_ceil(TRANSFER_PART_SIZE).max(1) {
+            let len = (size - i * TRANSFER_PART_SIZE).min(TRANSFER_PART_SIZE) as usize;
+            let bytes = &mut buffer[..len];
+            file.read_exact(bytes)?;
+            hasher.update(bytes);
+            part_hashes.push(lanvault_core::blake3_hash(bytes));
+        }
+        let after = file.metadata()?;
+        if after.len() != size || before.modified().ok() != after.modified().ok() {
+            return Err(ClientError::InvalidInput(
+                "source file changed while preparing its transfer".into(),
+            ));
+        }
+        Ok(Self {
+            filename: path.file_name().and_then(|name| name.to_str()).unwrap_or("file").into(),
+            size,
+            hash: hasher.finalize().to_hex().to_string(),
+            part_hashes,
+        })
+    }
+}
+
 pub struct ResumableFileTransferClient {
     http: Client,
     endpoint_base_url: String,
@@ -339,7 +387,6 @@ impl ResumableFileTransferClient {
         pin: crate::transport::PeerFingerprint,
     ) -> Result<Self, ClientError> {
         let http = crate::transport::peer_http_builder(pin)?
-            .read_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
             .tcp_nodelay(true)
             .build()?;
@@ -351,149 +398,170 @@ impl ResumableFileTransferClient {
     }
 
     pub async fn send_file_resumable(&self, file_path: &Path) -> Result<(), ClientError> {
-        use std::io::{Read, Seek, SeekFrom};
-        const PART_SIZE: u64 = 2 * 1024 * 1024;
+        let prepared = Self::prepare_file(file_path).await?;
+        let transfer_id = Self::file_fingerprint(&prepared);
+        self.send_with_reconciliation(file_path, &transfer_id, &prepared).await
+    }
 
-        let path_owned = file_path.to_path_buf();
-        let (filename, total_size, file_blake3_hex) =
-            tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64, String)> {
-                let meta = std::fs::metadata(&path_owned)?;
-                let total_size = meta.len();
-                let filename = path_owned
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-                    .to_string();
-                let mut file = std::fs::File::open(&path_owned)?;
-                let hash = lanvault_core::blake3_hash_reader(&mut file)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                Ok((filename, total_size, hex::encode(hash)))
-            })
+    pub async fn send_file_resumable_with_state(
+        &self,
+        file_path: &Path,
+        db: &std::sync::Arc<lanvault_core::Database>,
+        peer_id: &str,
+    ) -> Result<(), ClientError> {
+        let prepared = Self::prepare_file(file_path).await?;
+        let fingerprint = Self::file_fingerprint(&prepared);
+        let slot_content = format!("{peer_id}\\0{}", file_path.to_string_lossy());
+        let slot = format!("outgoing_transfer:{}", hex::encode(lanvault_core::blake3_hash(slot_content.as_bytes())));
+        let begin_db = std::sync::Arc::clone(db);
+        let begin_slot = slot.clone();
+        let begin_fingerprint = fingerprint.clone();
+        let id = tokio::task::spawn_blocking(move || begin_db.begin_outgoing_transfer(&begin_slot, &begin_fingerprint))
             .await
-            .map_err(|e| ClientError::Io(std::io::Error::other(e.to_string())))??;
+            .map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
 
-        let id_seed = format!("{filename}:{total_size}:{file_blake3_hex}");
-        let transfer_id = hex::encode(&lanvault_core::blake3_hash(id_seed.as_bytes())[..16]);
+        self.send_with_reconciliation(file_path, &id, &prepared).await?;
 
-        let init_url = format!("{}/api/transfers/init", self.endpoint_base_url);
-        let mut init_req = self.http.post(&init_url).json(&serde_json::json!({
-            "transfer_id": transfer_id,
-            "filename": filename,
-            "total_size": total_size,
-            "chunk_size": PART_SIZE,
-            "file_blake3_hex": file_blake3_hex,
-        }));
-        if let Some(c) = &self.session_cookie {
-            init_req = init_req.header("Cookie", format!("lv_session={c}"));
+        let finish_db = std::sync::Arc::clone(db);
+        tokio::task::spawn_blocking(move || finish_db.finish_outgoing_transfer(&slot, &id, &fingerprint))
+            .await
+            .map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
+        Ok(())
+    }
+
+    async fn prepare_file(file_path: &Path) -> Result<PreparedTransfer, ClientError> {
+        let source = file_path.to_path_buf();
+        tokio::task::spawn_blocking(move || PreparedTransfer::read(&source))
+            .await
+            .map_err(|err| ClientError::Io(std::io::Error::other(err)))?
+    }
+
+    fn file_fingerprint(prepared: &PreparedTransfer) -> String {
+        let seed = format!("{}:{}:{}", prepared.filename, prepared.size, prepared.hash);
+        hex::encode(&lanvault_core::blake3_hash(seed.as_bytes())[..16])
+    }
+
+    async fn send_with_reconciliation(
+        &self,
+        file_path: &Path,
+        transfer_id: &str,
+        prepared: &PreparedTransfer,
+    ) -> Result<(), ClientError> {
+        let result = self.send_prepared(file_path, transfer_id, prepared).await;
+        if let Err(ClientError::RemoteRejected { status: 409, body }) = &result {
+            if serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|reply| reply["error"].as_str().map(str::to_owned))
+                .as_deref()
+                == Some(lanvault_core::TRANSFER_STAGING_RESET)
+            {
+                return self.send_prepared(file_path, transfer_id, prepared).await;
+            }
         }
-        let init_resp = init_req.send().await?;
-        if !init_resp.status().is_success() {
-            let status = init_resp.status().as_u16();
-            let body = init_resp.text().await.unwrap_or_default();
-            return Err(ClientError::RemoteRejected { status, body });
-        }
+        result
+    }
+
+    async fn send_prepared(
+        &self,
+        file_path: &Path,
+        transfer_id: &str,
+        file: &PreparedTransfer,
+    ) -> Result<(), ClientError> {
+        const PARALLEL_PARTS: usize = 4;
         #[derive(Deserialize)]
-        struct InitResp {
+        struct InitResponse {
             total_parts: u64,
             received_parts: Vec<u64>,
         }
-        let init_data: InitResp = init_resp.json().await?;
-        let received_set: std::collections::HashSet<u64> =
-            init_data.received_parts.into_iter().collect();
 
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-        let mut tasks = tokio::task::JoinSet::new();
+        let init_url = format!("{}/api/transfers/init", self.endpoint_base_url);
+        let init = self.http.post(init_url)
+            .timeout(Duration::from_secs(60))
+            .json(&serde_json::json!({
+                "transfer_id": transfer_id,
+                "filename": file.filename,
+                "total_size": file.size,
+                "chunk_size": TRANSFER_PART_SIZE,
+                "file_blake3_hex": file.hash,
+            }));
+        let init_data: InitResponse =
+            send_transfer_request(init, self.session_cookie.as_deref()).await?.json().await?;
+        if init_data.total_parts != file.part_hashes.len() as u64
+            || init_data.received_parts.iter().any(|&index| index >= init_data.total_parts)
+        {
+            return Err(ClientError::InvalidInput("invalid transfer progress from receiver".into()));
+        }
+        let received: std::collections::HashSet<_> = init_data.received_parts.into_iter().collect();
 
-        for part_idx in 0..init_data.total_parts {
-            if received_set.contains(&part_idx) {
+        let mut parts = tokio::task::JoinSet::new();
+        for (index, &expected_hash) in file.part_hashes.iter().enumerate() {
+            let index = index as u64;
+            if received.contains(&index) {
                 continue;
             }
-            let permit =
-                sem.clone().acquire_owned().await.map_err(|_| {
-                    ClientError::Io(std::io::Error::other("transfer semaphore closed"))
-                })?;
-            let path_for_part = file_path.to_path_buf();
+            if parts.len() == PARALLEL_PARTS {
+                parts.join_next().await.expect("pending part")
+                    .map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
+            }
+            let offset = index * TRANSFER_PART_SIZE;
+            let len = (file.size - offset).min(TRANSFER_PART_SIZE) as usize;
+            let path = file_path.to_path_buf();
             let http = self.http.clone();
-            let base = self.endpoint_base_url.clone();
             let cookie = self.session_cookie.clone();
-            let tid = transfer_id.clone();
+            let url = format!("{}/api/transfers/{transfer_id}/parts/{index}", self.endpoint_base_url);
+            parts.spawn(async move {
+                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ClientError> {
+                    use std::io::{Read, Seek, SeekFrom};
 
-            tasks.spawn(async move {
-                let _permit = permit;
-                let offset = part_idx.saturating_mul(PART_SIZE);
-                let to_read = if total_size == 0 {
-                    0
-                } else {
-                    PART_SIZE.min(total_size.saturating_sub(offset)) as usize
-                };
-                let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                    let mut buf = vec![0u8; to_read];
-                    if to_read > 0 {
-                        let mut f = std::fs::File::open(&path_for_part)?;
-                        f.seek(SeekFrom::Start(offset))?;
-                        f.read_exact(&mut buf)?;
+                    let mut bytes = vec![0; len];
+                    if len != 0 {
+                        let mut source = std::fs::File::open(path)?;
+                        source.seek(SeekFrom::Start(offset))?;
+                        source.read_exact(&mut bytes)?;
                     }
-                    Ok(buf)
+                    if lanvault_core::blake3_hash(&bytes) != expected_hash {
+                        return Err(ClientError::InvalidInput(
+                            "source file changed while uploading its parts".into(),
+                        ));
+                    }
+                    Ok(bytes)
                 })
                 .await
-                .map_err(|e| ClientError::Io(std::io::Error::other(e.to_string())))??;
-
-                let part_hash = hex::encode(lanvault_core::blake3_hash(&bytes));
-                let part_url = format!("{base}/api/transfers/{tid}/parts/{part_idx}");
-                let max_attempts = 4u32;
-                let mut attempt = 0u32;
-                loop {
-                    attempt += 1;
-                    let mut req = http
-                        .put(&part_url)
-                        .header("Content-Type", "application/octet-stream")
-                        .header("X-LanVault-Part-Blake3", &part_hash)
-                        .body(bytes.clone());
-                    if let Some(ref c) = cookie {
-                        req = req.header("Cookie", format!("lv_session={c}"));
-                    }
-                    match req.send().await {
-                        Ok(resp) if resp.status().is_success() => return Ok::<(), ClientError>(()),
-                        Ok(resp) => {
-                            let status = resp.status().as_u16();
-                            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
-                                && attempt < max_attempts
-                            {
-                                tokio::time::sleep(Duration::from_millis(400u64 << (attempt - 1)))
-                                    .await;
-                                continue;
-                            }
-                            let body = resp.text().await.unwrap_or_default();
-                            return Err(ClientError::RemoteRejected { status, body });
-                        }
-                        Err(_err) if attempt < max_attempts => {
-                            tokio::time::sleep(Duration::from_millis(400u64 << (attempt - 1)))
-                                .await;
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
-                }
+                .map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
+                let request = http.put(url)
+                    .timeout(Duration::from_secs(300))
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-LanVault-Part-Blake3", hex::encode(expected_hash))
+                    .body(bytes);
+                send_transfer_request(request, cookie.as_deref()).await?;
+                Ok::<(), ClientError>(())
             });
         }
-
-        while let Some(res) = tasks.join_next().await {
-            res.map_err(|e| ClientError::Io(std::io::Error::other(e.to_string())))??;
+        while let Some(part) = parts.join_next().await {
+            part.map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
         }
 
-        let commit_url = format!(
-            "{}/api/transfers/{}/commit",
-            self.endpoint_base_url, transfer_id
-        );
-        let mut commit_req = self.http.post(&commit_url);
-        if let Some(c) = &self.session_cookie {
-            commit_req = commit_req.header("Cookie", format!("lv_session={c}"));
-        }
-        let commit_resp = commit_req.send().await?;
-        if !commit_resp.status().is_success() {
-            let status = commit_resp.status().as_u16();
-            let body = commit_resp.text().await.unwrap_or_default();
-            return Err(ClientError::RemoteRejected { status, body });
-        }
+        let url = format!("{}/api/transfers/{transfer_id}/commit", self.endpoint_base_url);
+        let commit = self.http.post(url).timeout(Duration::from_secs(30 * 60));
+        send_transfer_request(commit, self.session_cookie.as_deref()).await?;
         Ok(())
     }
+}
+
+
+async fn send_transfer_request(
+    mut request: reqwest::RequestBuilder,
+    session: Option<&str>,
+) -> Result<reqwest::Response, ClientError> {
+    if let Some(session) = session {
+        request = request.header("Cookie", format!("lv_session={session}"));
+    }
+    let reply = crate::transport::send_with_retry(request).await?;
+    if !reply.status().is_success() {
+        return Err(ClientError::RemoteRejected {
+            status: reply.status().as_u16(),
+            body: reply.text().await.unwrap_or_default(),
+        });
+    }
+    Ok(reply)
 }

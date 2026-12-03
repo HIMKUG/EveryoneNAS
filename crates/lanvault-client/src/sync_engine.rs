@@ -951,51 +951,70 @@ impl SyncEngine {
         self.check_policy().await?;
         let abs_path = entry.abs_path.clone();
         let seal_for_worker = Arc::clone(seal_ctx);
+        let expected_size = entry.size;
+        let expected_hash = entry.content_hash;
+        let (packed_tx, mut packed_rx) = mpsc::channel::<PackedChunk>(CHUNK_UPLOAD_CONCURRENCY);
+        let worker = tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
+            use std::io::Read;
 
-        let packed_chunks: Vec<PackedChunk> = tokio::task::spawn_blocking(move || {
             let file = File::open(&abs_path)?;
-            let reader = BufReader::with_capacity(512 * 1024, file);
-            let mut chunks = Vec::new();
-            chunk_stream(reader, ChunkParams::default(), |_desc, raw_bytes| {
-                let packed = pack_chunk_with_context(
-                    &raw_bytes,
-                    Some(&seal_for_worker),
-                    DEFAULT_ZSTD_LEVEL,
-                )?;
-                chunks.push(packed);
-                Ok(())
-            })?;
-            Ok::<Vec<PackedChunk>, ClientError>(chunks)
-        })
-        .await
-        .map_err(|err| {
-            ClientError::Io(std::io::Error::other(format!(
-                "chunk worker panicked: {err}"
-            )))
-        })??;
+            let reader = BufReader::with_capacity(512 * 1024, &file);
+            let mut hasher = lanvault_core::Blake3Hasher::new();
+            let mut bytes_read = 0;
+            chunk_stream(
+                reader.take(expected_size.saturating_add(1)),
+                ChunkParams::default(),
+                |_desc, raw_bytes| {
+                    bytes_read += raw_bytes.len() as u64;
+                    hasher.update(&raw_bytes);
+                    let packed = pack_chunk_with_context(
+                        &raw_bytes,
+                        Some(&seal_for_worker),
+                        DEFAULT_ZSTD_LEVEL,
+                    )?;
+                    packed_tx.blocking_send(packed).map_err(|_| {
+                        lanvault_core::LanVaultError::Io(std::io::ErrorKind::BrokenPipe.into())
+                    })
+                },
+            )?;
+            if bytes_read != expected_size
+                || file.metadata()?.len() != expected_size
+                || expected_hash.is_some_and(|hash| hasher.finalize().as_bytes() != &hash)
+            {
+                return Err(ClientError::InvalidInput(format!(
+                    "file changed while it was being backed up: {}",
+                    abs_path.display()
+                )));
+            }
+            Ok(())
+        });
 
-        let chunk_hashes_hex: Vec<String> = packed_chunks
-            .iter()
-            .map(|c| hex::encode(c.stored_hash))
-            .collect();
-
-        if !packed_chunks.is_empty() {
-            let unique_hashes: Vec<String> = {
-                let mut seen = HashSet::with_capacity(chunk_hashes_hex.len());
-                chunk_hashes_hex
-                    .iter()
-                    .filter(|h| seen.insert((*h).clone()))
-                    .cloned()
-                    .collect()
-            };
-            let check = self.batch_check_chunks(vault_id, unique_hashes).await?;
-            let missing_set: HashSet<String> = check.missing.into_iter().collect();
-
-            let mut uploaded_in_file: HashSet<[u8; 32]> = HashSet::new();
-            for chunk in packed_chunks {
+        let mut chunk_hashes_hex = Vec::new();
+        let mut seen = HashSet::new();
+        let mut batch = Vec::with_capacity(CHUNK_UPLOAD_CONCURRENCY);
+        while packed_rx.recv_many(&mut batch, CHUNK_UPLOAD_CONCURRENCY).await != 0 {
+            let mut candidates = Vec::new();
+            for chunk in batch.drain(..) {
                 let hash_hex = hex::encode(chunk.stored_hash);
+                chunk_hashes_hex.push(hash_hex.clone());
                 report.bytes_processed += chunk.raw_size as u64;
-                if !missing_set.contains(&hash_hex) || !uploaded_in_file.insert(chunk.stored_hash) {
+                if seen.insert(chunk.stored_hash) {
+                    candidates.push((hash_hex, chunk));
+                } else {
+                    report.chunks_deduplicated += 1;
+                }
+            }
+
+            if candidates.is_empty() {
+                continue;
+            }
+            let check = self.batch_check_chunks(
+                vault_id,
+                candidates.iter().map(|(hash, _)| hash.clone()).collect(),
+            ).await?;
+            let missing: HashSet<_> = check.missing.into_iter().collect();
+            for (hash_hex, chunk) in candidates {
+                if !missing.contains(&hash_hex) {
                     report.chunks_deduplicated += 1;
                     continue;
                 }
@@ -1012,6 +1031,7 @@ impl SyncEngine {
                 }
             }
         }
+        worker.await.map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
 
         Ok(CatalogDeltaOp {
             path_key: entry.path_key.clone(),
@@ -1054,15 +1074,14 @@ impl SyncEngine {
             "{}/api/vaults/{vault_id}/chunks/check",
             self.endpoint_base_url
         );
-        let resp = self
+        let request = self
             .apply_auth(
                 self.http
                     .post(&url)
                     .json(&ChunkBatchCheckRequest { hashes_hex }),
             )
-            .await
-            .send()
-            .await?;
+            .await;
+        let resp = crate::transport::send_with_retry(request).await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -1082,21 +1101,24 @@ impl SyncEngine {
             "{}/api/vaults/{vault_id}/chunks/{hash_hex}",
             self.endpoint_base_url
         );
-        let resp = self
+        let request = self
             .apply_auth(
                 self.http
                     .put(&url)
+                    .timeout(Duration::from_secs(300))
                     .header("Content-Type", "application/octet-stream")
                     .header("X-LanVault-Encoding", "xchacha20poly1305+zstd")
                     .header("X-LanVault-Raw-Size", raw_size.to_string())
                     .body(stored_bytes),
             )
-            .await
-            .send()
-            .await?;
+            .await;
+        Self::chunk_upload_result(crate::transport::send_with_retry(request).await?).await
+    }
+
+    async fn chunk_upload_result(resp: reqwest::Response) -> Result<bool, ClientError> {
         match resp.status() {
             StatusCode::CREATED => Ok(false),
-            StatusCode::OK | StatusCode::CONFLICT | StatusCode::NOT_MODIFIED => Ok(true),
+            StatusCode::OK | StatusCode::NOT_MODIFIED => Ok(true),
             other => {
                 let body = resp.text().await.unwrap_or_default();
                 Err(ClientError::RemoteRejected {
@@ -1142,11 +1164,10 @@ impl SyncEngine {
         commit_url: &str,
         req_payload: &CatalogCommitRequest,
     ) -> Result<CatalogCommitResponse, ClientError> {
-        let resp = self
+        let request = self
             .apply_auth(self.http.post(commit_url).json(req_payload))
-            .await
-            .send()
-            .await?;
+            .await;
+        let resp = crate::transport::send_with_retry(request).await?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -1685,47 +1706,19 @@ impl SyncEngine {
                     up_probe.add_bytes(stored_bytes.len() as u64);
                     let hash_hex = hex::encode(stored_hash);
                     let url = format!("{base}/api/vaults/{vid}/chunks/{hash_hex}");
-                    let max_attempts: u32 = 4;
-                    let mut attempt: u32 = 0;
-                    loop {
-                        attempt += 1;
-                        let mut req = http
-                            .put(&url)
-                            .header("Content-Type", "application/octet-stream")
-                            .header("X-LanVault-Encoding", wire_encoding)
-                            .header("X-LanVault-Raw-Size", raw_size.to_string())
-                            .body(stored_bytes.clone());
+                    let mut req = http
+                        .put(&url)
+                        .timeout(Duration::from_secs(300))
+                        .header("Content-Type", "application/octet-stream")
+                        .header("X-LanVault-Encoding", wire_encoding)
+                        .header("X-LanVault-Raw-Size", raw_size.to_string())
+                        .body(stored_bytes);
                     if let Some(ref c) = cookie {
-                        req = req.header("Cookie", format!("lv_session={c}"));
+                    req = req.header("Cookie", format!("lv_session={c}"));
                     }
-                    match req.send().await {
-                        Ok(resp) => match resp.status() {
-                            StatusCode::CREATED => break Ok((stored_hash, raw_size, false)),
-                            StatusCode::OK | StatusCode::CONFLICT | StatusCode::NOT_MODIFIED => {
-                                break Ok((stored_hash, raw_size, true))
-                            }
-                            other if matches!(other.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
-                                && attempt < max_attempts =>
-                            {
-                                let delay_ms = 400u64 << (attempt - 1);
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            }
-                            other => {
-                                let body = resp.text().await.unwrap_or_default();
-                                break Err(ClientError::RemoteRejected {
-                                    status: other.as_u16(),
-                                    body,
-                                });
-                            }
-                        },
-                        Err(err) if attempt < max_attempts => {
-                            let delay_ms = 400u64 << (attempt - 1);
-                            tracing::warn!(attempt, delay_ms, error = %err, "chunk upload transient error, retrying");
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        Err(err) => break Err(err.into()),
-                        }
-                    }
+                    let reply = crate::transport::send_with_retry(req).await?;
+                    let deduplicated = Self::chunk_upload_result(reply).await?;
+                    Ok((stored_hash, raw_size, deduplicated))
                 });
             }
 

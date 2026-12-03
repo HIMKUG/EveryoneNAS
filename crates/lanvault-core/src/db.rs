@@ -269,6 +269,30 @@ pub struct Database {
     read_rr: AtomicUsize,
 }
 
+pub(crate) struct DurableWriter<'a>(std::sync::MutexGuard<'a, Connection>);
+
+impl std::ops::Deref for DurableWriter<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DurableWriter<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for DurableWriter<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.pragma_update(None, "synchronous", "NORMAL") {
+            tracing::warn!(%error, "failed to restore SQLite bulk-write synchronization");
+        }
+    }
+}
+
 /// Process-wide cache of migrated handles keyed by normalized database path.
 static SHARED_DB_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Database>>>> = OnceLock::new();
 
@@ -378,6 +402,14 @@ impl Database {
 
     pub(crate) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("database mutex poisoned")
+    }
+
+    // A FULL WAL commit also flushes preceding chunk index rows on this connection.
+    // Keep NORMAL for bulk staging, and hold the lock until the metadata commit ends.
+    pub(crate) fn lock_durable_writer(&self) -> Result<DurableWriter<'_>> {
+        let conn = self.lock_conn();
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(DurableWriter(conn))
     }
 
     pub(crate) fn lock_read_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -737,7 +769,7 @@ PRAGMA mmap_size = 268435456;";
     // -------------------------------------------------------------------------
 
     pub fn insert_vault(&self, vault: &VaultRecord, volumes: &[VaultVolumeRecord]) -> Result<()> {
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction()?;
         tx.execute(
             r#"
@@ -1079,6 +1111,21 @@ PRAGMA mmap_size = 268435456;";
         Ok(affected == 1)
     }
 
+    pub fn get_chunk_encoding(
+        &self,
+        vault_id: &str,
+        hash_blake3: &[u8; 32],
+    ) -> Result<Option<(u64, String)>> {
+        let conn = self.lock_read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT raw_size, compression FROM chunks WHERE vault_id = ?1 AND hash_blake3 = ?2",
+                params![vault_id, hash_blake3.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn get_chunk(&self, vault_id: &str, hash_blake3: &[u8; 32]) -> Result<Option<ChunkRecord>> {
         let conn = self.lock_read_conn();
         let row = conn
@@ -1232,8 +1279,37 @@ PRAGMA mmap_size = 268435456;";
         snap: &SnapshotRecord,
         chunk_hashes: &[[u8; 32]],
     ) -> Result<bool> {
-        let mut conn = self.lock_conn();
+        self.insert_recovered_snapshot(snap, chunk_hashes, &[])
+    }
+
+    pub fn insert_recovered_snapshot(
+        &self,
+        snap: &SnapshotRecord,
+        chunk_hashes: &[[u8; 32]],
+        recovered_encodings: &[([u8; 32], u64, &str)],
+    ) -> Result<bool> {
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction()?;
+        for (hash, raw_size, compression) in recovered_encodings {
+            if *raw_size == 0
+                || *raw_size > crate::CHUNK_MAX_SIZE as u64
+                || !matches!(*compression, "zstd" | "raw")
+            {
+                return Err(LanVaultError::InvalidInput("invalid recovered chunk encoding".into()));
+            }
+            let matched = tx.execute(
+                "UPDATE chunks SET raw_size = ?3, compression = ?4
+                 WHERE vault_id = ?1 AND hash_blake3 = ?2
+                   AND (raw_size = 0 OR (raw_size = ?3 AND compression = ?4))",
+                params![snap.vault_id, hash.as_slice(), *raw_size as i64, compression],
+            )?;
+            if matched == 0 {
+                return Err(LanVaultError::InvalidState(format!(
+                    "recovery metadata conflicts with the index for chunk {}",
+                    hex::encode(hash)
+                )));
+            }
+        }
         let existing = tx
             .query_row(
                 "SELECT vault_id, rule_id, device_id, root_tree_hash, retention_tier,
@@ -1255,9 +1331,15 @@ PRAGMA mmap_size = 268435456;";
                 },
             )
             .optional()?;
+        let inserted_snapshot = existing.is_none();
         if let Some(existing) = existing {
+            // Older revisions normalized an empty rule id to `legacy` while rebuilding an
+            // index, so both spellings must compare equal or the same manifest is rejected.
+            let same_rule_id = existing.1 == snap.rule_id
+                || (existing.1.is_empty() && snap.rule_id == "legacy")
+                || (snap.rule_id.is_empty() && existing.1 == "legacy");
             let identical = existing.0 == snap.vault_id
-                && existing.1 == snap.rule_id
+                && same_rule_id
                 && existing.2 == snap.device_id
                 && existing.3 == snap.root_tree_hash
                 && existing.4 == snap.retention_tier.as_str()
@@ -1270,43 +1352,27 @@ PRAGMA mmap_size = 268435456;";
                     snap.snapshot_id
                 )));
             }
-            for hash in chunk_hashes {
-                let inserted = tx.execute(
-                    "INSERT OR IGNORE INTO snapshot_chunks
-                        (snapshot_id, vault_id, chunk_hash)
-                     VALUES (?1, ?2, ?3)",
-                    params![snap.snapshot_id, snap.vault_id, hash.as_slice()],
-                )?;
-                if inserted == 1 {
-                    tx.execute(
-                        "UPDATE chunks SET ref_count = ref_count + 1
-                         WHERE vault_id = ?1 AND hash_blake3 = ?2",
-                        params![snap.vault_id, hash.as_slice()],
-                    )?;
-                }
-            }
-            tx.commit()?;
-            return Ok(false);
+        } else {
+            tx.execute(
+                r#"
+                INSERT INTO snapshots (
+                    snapshot_id, vault_id, rule_id, device_id, root_tree_hash,
+                    retention_tier, file_count, total_bytes, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+                params![
+                    snap.snapshot_id,
+                    snap.vault_id,
+                    snap.rule_id,
+                    snap.device_id,
+                    snap.root_tree_hash.as_slice(),
+                    snap.retention_tier.as_str(),
+                    snap.file_count as i64,
+                    snap.total_bytes as i64,
+                    snap.created_at,
+                ],
+            )?;
         }
-        tx.execute(
-            r#"
-            INSERT INTO snapshots (
-                snapshot_id, vault_id, rule_id, device_id, root_tree_hash,
-                retention_tier, file_count, total_bytes, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            "#,
-            params![
-                snap.snapshot_id,
-                snap.vault_id,
-                snap.rule_id,
-                snap.device_id,
-                snap.root_tree_hash.as_slice(),
-                snap.retention_tier.as_str(),
-                snap.file_count as i64,
-                snap.total_bytes as i64,
-                snap.created_at,
-            ],
-        )?;
         for hash in chunk_hashes {
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO snapshot_chunks (snapshot_id, vault_id, chunk_hash)
@@ -1329,7 +1395,7 @@ PRAGMA mmap_size = 268435456;";
             }
         }
         tx.commit()?;
-        Ok(true)
+        Ok(inserted_snapshot)
     }
 
     pub fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>> {
@@ -1798,7 +1864,7 @@ PRAGMA mmap_size = 268435456;";
             "db.batch_delete_snapshots",
             Some(format!("count={}", snapshot_ids.len())),
         );
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction()?;
         let mut total = 0usize;
         for id in snapshot_ids {
@@ -2307,6 +2373,31 @@ impl Database {
         Ok(())
     }
 
+    pub fn begin_outgoing_transfer(&self, slot: &str, fingerprint: &str) -> Result<String> {
+        let conn = self.lock_durable_writer()?;
+        let pending = conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![slot],
+            |row| row.get::<_, String>(0),
+        ).optional()?;
+        if let Some((id, seen_fingerprint)) = pending.as_deref().and_then(|value| value.split_once(':')) {
+            if seen_fingerprint == fingerprint {
+                return Ok(id.to_string());
+            }
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self::write_setting(&conn, slot, &format!("{id}:{fingerprint}"))?;
+        Ok(id)
+    }
+
+    pub fn finish_outgoing_transfer(&self, slot: &str, id: &str, fingerprint: &str) -> Result<()> {
+        self.lock_durable_writer()?.execute(
+            "DELETE FROM app_settings WHERE key = ?1 AND value = ?2",
+            params![slot, format!("{id}:{fingerprint}")],
+        )?;
+        Ok(())
+    }
+
     fn load_transfer_parts_with_conn(conn: &Connection, transfer_id: &str) -> Result<Vec<u64>> {
         let mut stmt = conn.prepare(
             "SELECT part_index FROM transfer_session_parts WHERE transfer_id = ?1 ORDER BY part_index ASC",
@@ -2321,7 +2412,7 @@ impl Database {
         &self,
         rec: &TransferSessionRecord,
     ) -> Result<TransferSessionRecord> {
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let existing_opt = conn
             .query_row(
                 "SELECT transfer_id, owner_device_id, filename, total_size, chunk_size, total_parts, file_blake3, encoding, status, saved_path, created_at, updated_at, expires_at FROM transfer_sessions WHERE transfer_id = ?1",
@@ -2422,7 +2513,11 @@ impl Database {
         let conn = self.lock_read_conn();
         let mut record = Self::query_transfer_session(&conn, transfer_id)?;
         if let Some(rec) = record.as_mut() {
-            rec.received_parts = Self::load_transfer_parts_with_conn(&conn, &rec.transfer_id)?;
+            rec.received_parts = if rec.status == "completed" {
+                (0..rec.total_parts).collect()
+            } else {
+                Self::load_transfer_parts_with_conn(&conn, &rec.transfer_id)?
+            };
         }
         Ok(record)
     }
@@ -2494,6 +2589,33 @@ impl Database {
         Ok(count > 0)
     }
 
+    pub fn has_transfer_part(&self, transfer_id: &str, part_index: u64) -> Result<bool> {
+        Ok(self.lock_read_conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_session_parts WHERE transfer_id = ?1 AND part_index = ?2)",
+            params![transfer_id, part_index as i64],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn reset_transfer_progress(&self, transfer_id: &str, now: i64) -> Result<()> {
+        let mut conn = self.lock_durable_writer()?;
+        let tx = conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE transfer_sessions SET received_parts = '[]', saved_path = NULL,
+                 updated_at = ?2, expires_at = ?3 WHERE transfer_id = ?1 AND status = 'active'",
+            params![transfer_id, now, now + crate::TRANSFER_IDLE_TIMEOUT_SECS],
+        )?;
+        if updated != 1 {
+            return Err(LanVaultError::InvalidState("transfer session is not active".into()));
+        }
+        tx.execute(
+            "DELETE FROM transfer_session_parts WHERE transfer_id = ?1",
+            params![transfer_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn mark_transfer_part_received(
         &self,
         transfer_id: &str,
@@ -2501,7 +2623,7 @@ impl Database {
         part_size: u64,
         now_secs: i64,
     ) -> Result<()> {
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction()?;
         tx.execute(
             r#"
@@ -2514,8 +2636,9 @@ impl Database {
             params![transfer_id, part_index as i64, part_size as i64, now_secs],
         )?;
         let updated = tx.execute(
-            "UPDATE transfer_sessions SET updated_at = ?2 WHERE transfer_id = ?1 AND status = 'active'",
-            params![transfer_id, now_secs],
+            "UPDATE transfer_sessions SET updated_at = ?2, expires_at = ?3
+             WHERE transfer_id = ?1 AND status = 'active'",
+            params![transfer_id, now_secs, now_secs + crate::TRANSFER_IDLE_TIMEOUT_SECS],
         )?;
         if updated == 0 {
             return Err(LanVaultError::InvalidState(
@@ -2544,7 +2667,7 @@ impl Database {
         total_size: u64,
         now_secs: i64,
     ) -> Result<()> {
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction()?;
         let updated = tx.execute(
             "UPDATE transfer_sessions SET status = 'completed', updated_at = ?3 WHERE transfer_id = ?1 AND status = 'active' AND saved_path = ?2",
@@ -2571,12 +2694,18 @@ impl Database {
                 now_secs
             ],
         )?;
+        // Keep the completion receipt for delayed retries; individual parts
+        // have no role once the received file and history are committed.
+        tx.execute(
+            "DELETE FROM transfer_session_parts WHERE transfer_id = ?1",
+            params![transfer_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn reserve_transfer_destination(&self, transfer_id: &str, path: &str) -> Result<()> {
-        let updated = self.lock_conn().execute(
+        let updated = self.lock_durable_writer()?.execute(
             "UPDATE transfer_sessions SET saved_path = ?2 WHERE transfer_id = ?1 AND status = 'active' AND saved_path IS NULL AND NOT EXISTS (SELECT 1 FROM transfer_sessions WHERE saved_path = ?2 AND status = 'active')",
             params![transfer_id, path],
         )?;
@@ -2607,21 +2736,31 @@ impl Database {
         Ok(())
     }
 
-    pub fn prune_expired_transfer_sessions(&self, now_secs: i64) -> Result<Vec<String>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT transfer_id FROM transfer_sessions WHERE (status = 'active' AND saved_path IS NULL AND expires_at < ?1) OR status = 'expired' OR (status = 'completed' AND updated_at < ?2)",
-        )?;
-        let stale_cutoff = now_secs.saturating_sub(3600);
-        let ids: Vec<String> = stmt
-            .query_map(params![now_secs, stale_cutoff], |r| r.get(0))?
+    fn expired_transfer_predicate() -> &'static str {
+        "(status = 'active' AND expires_at <= ?1 AND (saved_path IS NULL OR expires_at <= ?2))
+          OR status = 'expired'"
+    }
+
+    pub fn expired_transfer_session_ids(&self, now: i64) -> Result<Vec<String>> {
+        let conn = self.lock_read_conn();
+        let mut query = conn.prepare(&format!(
+            "SELECT transfer_id FROM transfer_sessions WHERE {}",
+            Self::expired_transfer_predicate(),
+        ))?;
+        let cutoff = now.saturating_sub(crate::TRANSFER_IDLE_TIMEOUT_SECS);
+        let result = query.query_map(params![now, cutoff], |row| row.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
-        conn.execute(
-            "DELETE FROM transfer_sessions WHERE (status = 'active' AND saved_path IS NULL AND expires_at < ?1) OR status = 'expired' OR (status = 'completed' AND updated_at < ?2)",
-            params![now_secs, stale_cutoff],
+        Ok(result)
+    }
+
+    pub fn prune_expired_transfer_session(&self, transfer_id: &str, now: i64) -> Result<()> {
+        let cutoff = now.saturating_sub(crate::TRANSFER_IDLE_TIMEOUT_SECS);
+        self.lock_durable_writer()?.execute(
+            &format!("DELETE FROM transfer_sessions WHERE transfer_id = ?3 AND ({})",
+                Self::expired_transfer_predicate()),
+            params![now, cutoff, transfer_id],
         )?;
-        Ok(ids)
+        Ok(())
     }
 
     pub fn get_chunk_compression(&self, vault_id: &str, hash_blake3: &[u8; 32]) -> String {
@@ -2638,6 +2777,37 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_writer_restores_bulk_write_mode_after_a_rollback() {
+        let db = Database::open_in_memory().unwrap();
+        {
+            let mut writer = db.lock_durable_writer().unwrap();
+            let mode: i64 = writer
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, 2);
+            let _uncommitted = writer.transaction().unwrap();
+        }
+        let mode: i64 = db
+            .lock_conn()
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 1);
+    }
+
+    #[test]
+    fn outgoing_transfer_retry_reuses_pending_id_but_next_send_gets_a_new_one() {
+        let db = Database::open_in_memory().unwrap();
+        let slot = "outgoing_transfer:test";
+        let first = db.begin_outgoing_transfer(slot, "same-file").unwrap();
+        assert_eq!(db.begin_outgoing_transfer(slot, "same-file").unwrap(), first);
+        db.finish_outgoing_transfer(slot, &first, "same-file").unwrap();
+        let second = db.begin_outgoing_transfer(slot, "same-file").unwrap();
+        assert_ne!(first, second);
+        db.finish_outgoing_transfer(slot, &first, "same-file").unwrap();
+        assert_eq!(db.begin_outgoing_transfer(slot, "same-file").unwrap(), second);
+    }
 
     #[test]
     fn app_settings_get_set_roundtrip() {

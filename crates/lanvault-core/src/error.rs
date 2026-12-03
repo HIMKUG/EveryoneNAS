@@ -74,3 +74,13 @@ pub enum LanVaultError {
 
 /// Convenience result alias for LanVault operations.
 pub type Result<T> = std::result::Result<T, LanVaultError>;
+
+impl LanVaultError {
+    pub fn is_storage_full(&self) -> bool {
+        match self {
+            Self::Io(error) => error.kind() == std::io::ErrorKind::StorageFull,
+            Self::Database(error) => error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        }
+    }
+}

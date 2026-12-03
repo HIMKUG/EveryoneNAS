@@ -70,7 +70,7 @@ mod win_scm {
 
     use anyhow::{Context, Result};
     use lanvault_core::Database;
-    use lanvault_server::{ServerConfig, ServerExitReason};
+    use lanvault_server::{ServerConfig, ServerExitReason, SERVER_SHUTDOWN_TIMEOUT};
     use tokio::sync::{oneshot, watch};
     use tracing::{error, info, warn};
     use windows_service::{
@@ -94,8 +94,7 @@ mod win_scm {
 
     const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
     const DEFAULT_PROGRAM_DATA_ROOT: &str = r"C:\ProgramData\EveryoneNAS";
-    const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
-    const SERVER_BIND_TIMEOUT: Duration = Duration::from_secs(10);
+    const START_PENDING_HINT: Duration = Duration::from_secs(10);
 
     define_windows_service!(ffi_service_main, lanvault_service_main);
 
@@ -220,10 +219,16 @@ mod win_scm {
         let db = Database::open(db_path)
             .with_context(|| format!("failed to open index.db at {}", db_path.display()))?;
         for volume in db.list_all_volumes()? {
-            if volume.volume_guid.is_some() {
+            if volume.volume_guid.is_some() || !volume.is_online {
                 continue;
             }
-            let guid = volume_guid::guid_for_mount_path(Path::new(&volume.mount_path))?;
+            let guid = match volume_guid::guid_for_mount_path(Path::new(&volume.mount_path)) {
+                Ok(guid) => guid,
+                Err(err) => {
+                    warn!(volume_id = %volume.volume_id, %err, "Windows Volume GUID unavailable");
+                    continue;
+                }
+            };
             db.update_volume_guid(&volume.volume_id, &guid)?;
             info!(
                 volume_id = %volume.volume_id,
@@ -303,7 +308,7 @@ mod win_scm {
             controls_accepted: ServiceControlAccept::empty(),
             exit_code: ServiceExitCode::Win32(0),
             checkpoint: 1,
-            wait_hint: Duration::from_secs(5),
+            wait_hint: START_PENDING_HINT,
             process_id: None,
         })?;
 
@@ -340,8 +345,7 @@ mod win_scm {
             .build()?;
 
         let (svc_stop_tx, svc_stop_rx) = watch::channel(false);
-        let (bound_tx, bound_rx) = oneshot::channel::<SocketAddr>();
-        let (server_exit_tx, server_exit_rx) = mpsc::channel::<()>();
+        let (bound_tx, mut bound_rx) = oneshot::channel::<SocketAddr>();
         let mut initial_bound_tx = Some(bound_tx);
 
         let mut server_task = runtime.spawn(async move {
@@ -377,25 +381,42 @@ mod win_scm {
                         info!("EveryoneNAS Windows Session 0 server stopped");
                         break;
                     }
-                    Err(err) => {
-                        error!(error = %err, "EveryoneNAS Windows Session 0 server exited with error");
-                        break;
-                    }
+                    Err(err) => return Err(err),
                 }
             }
-            let _ = server_exit_tx.send(());
+            Ok(())
         });
 
         let bound_addr = match runtime.block_on(async {
-            tokio::time::timeout(SERVER_BIND_TIMEOUT, bound_rx)
-                .await
-                .context("timed out waiting for LanVault server to bind")?
-                .context("EveryoneNAS server exited before binding a port")
+            let mut checkpoint = 1;
+            loop {
+                tokio::select! {
+                    bound = &mut bound_rx => {
+                        return bound.context("EveryoneNAS server exited before binding a port");
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        checkpoint += 1;
+                        status_handle.set_service_status(ServiceStatus {
+                            service_type: SERVICE_TYPE,
+                            current_state: ServiceState::StartPending,
+                            controls_accepted: ServiceControlAccept::empty(),
+                            exit_code: ServiceExitCode::Win32(0),
+                            checkpoint,
+                            wait_hint: START_PENDING_HINT,
+                            process_id: None,
+                        })?;
+                    }
+                }
+            }
         }) {
             Ok(addr) => addr,
             Err(err) => {
                 let _ = svc_stop_tx.send(true);
+                if server_task.is_finished() {
+                    runtime.block_on(&mut server_task)??;
+                }
                 server_task.abort();
+                runtime.shutdown_timeout(Duration::from_secs(1));
                 return Err(err);
             }
         };
@@ -404,6 +425,7 @@ mod win_scm {
         if let Err(err) = backfill_volume_guids(&db_path) {
             let _ = svc_stop_tx.send(true);
             server_task.abort();
+            runtime.shutdown_timeout(Duration::from_secs(1));
             return Err(err);
         }
 
@@ -417,48 +439,46 @@ mod win_scm {
             process_id: None,
         })?;
 
-        let unexpected_exit = loop {
-            match server_exit_rx.recv_timeout(Duration::from_millis(500)) {
+        let stop_requested = loop {
+            match stop_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(()) => break true,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stop_rx.try_recv().is_ok() {
-                        break false;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break true,
+                Err(mpsc::RecvTimeoutError::Timeout) if !server_task.is_finished() => {}
+                Err(_) => break false,
             }
         };
 
-        if unexpected_exit {
-            let _ = checkpoint_default_db(&db_path);
-            report_stopped(status_handle, ServiceExitCode::ServiceSpecific(1))?;
-            *stopped_reported = true;
-            anyhow::bail!("EveryoneNAS server exited while the service was running");
+        if stop_requested {
+            status_handle.set_service_status(ServiceStatus {
+                service_type: SERVICE_TYPE,
+                current_state: ServiceState::StopPending,
+                controls_accepted: ServiceControlAccept::empty(),
+                exit_code: ServiceExitCode::Win32(0),
+                checkpoint: 1,
+                wait_hint: SERVER_SHUTDOWN_TIMEOUT + Duration::from_secs(10),
+                process_id: None,
+            })?;
         }
-
-        status_handle.set_service_status(ServiceStatus {
-            service_type: SERVICE_TYPE,
-            current_state: ServiceState::StopPending,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 1,
-            wait_hint: Duration::from_secs(5),
-            process_id: None,
-        })?;
-
         let _ = svc_stop_tx.send(true);
-        runtime.block_on(async {
-            if tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, &mut server_task)
-                .await
-                .is_err()
-            {
-                warn!("EveryoneNAS server task exceeded 3s stop timeout; aborting");
+        let server_result = match runtime.block_on(async {
+            tokio::time::timeout(SERVER_SHUTDOWN_TIMEOUT, &mut server_task).await
+        }) {
+            Ok(joined) => joined
+                .context("EveryoneNAS server task failed to join")
+                .and_then(|result| result.context("EveryoneNAS server exited with an error")),
+            Err(_) => {
                 server_task.abort();
+                Err(anyhow::anyhow!("EveryoneNAS server exceeded its graceful stop deadline"))
             }
-        });
+        };
+        runtime.shutdown_timeout(Duration::from_secs(1));
 
-        let checkpoint_result = checkpoint_default_db(&db_path);
-        let exit_code = if checkpoint_result.is_ok() {
+        let result = server_result.and_then(|()| {
+            if !stop_requested {
+                anyhow::bail!("EveryoneNAS server exited while the service was running");
+            }
+            checkpoint_default_db(&db_path)
+        });
+        let exit_code = if result.is_ok() {
             ServiceExitCode::Win32(0)
         } else {
             ServiceExitCode::ServiceSpecific(1)
@@ -466,7 +486,7 @@ mod win_scm {
         report_stopped(status_handle, exit_code)?;
         *stopped_reported = true;
 
-        checkpoint_result
+        result
     }
 
     /// 注册 Windows Session 0 服务，配置 `ChangeServiceConfig2` (`1s / 5s / 10s`) 崩溃恢复与防火墙规则。

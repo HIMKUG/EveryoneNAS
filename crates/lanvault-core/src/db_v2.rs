@@ -1374,7 +1374,7 @@ impl Database {
         let payload_bytes = serde_json::to_vec(req)?;
         let payload_hash = blake3::hash(&payload_bytes).as_bytes().to_vec();
 
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = unix_timestamp_secs();
 
@@ -1889,7 +1889,7 @@ impl Database {
         now_ts: i64,
         batch_limit: usize,
     ) -> Result<Vec<(String, usize)>> {
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let limit_i64 = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
 

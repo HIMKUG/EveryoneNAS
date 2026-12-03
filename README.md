@@ -589,7 +589,7 @@ R8 Full Mode 下用 `proguard-rules.pro` 严格保留全部 JNI 方法、AIDL �
 | 决策 | 原因 |
 | :--- | :--- |
 | **Fat LTO + `codegen-units = 1`** | 跨 crate 内联，密码学热点收益显著 |
-| **`target-cpu=native`（Windows）** | 启用 AVX2 / AES-NI；跨机分发时改为显式 feature 列表 |
+| **通用 x64（Windows）** | 构建使用通用 CPU 基线，避免发布件依赖构建机特有指令 |
 | **`+neon,+aes,+sha2`（Android arm64）** | blake3 / chacha20poly1305 / zstd 走硬件指令 |
 | **`panic = "abort"`** | 去掉 unwind 表，二进制更小、分支预测更友好 |
 | **`strip = "symbols"`** | 发布件 4.8 MB，无调试符号泄露 |
@@ -674,9 +674,14 @@ copy .env.example .env
 ### 4. 一键发行脚本
 
 ```powershell
-.\scripts\build_windows_release.ps1   # 输出 dist/windows-release/
+.\scripts\build_windows_release.ps1            # 输出 dist/windows-release/ 与 ZIP、SHA-256
+.\scripts\build_windows_release.ps1 -Clean     # 复用 dist，旧产物移入备份目录
 .\scripts\build_android_release.ps1   # 输出 dist/android-release/
 ```
+
+Windows 构建输出运行目录、ZIP 和对应的 SHA-256 文件；`-OutputDirectory` 可指定其他输出根目录。公开发布前应在目标 Windows 上验证启动、服务启停、备份与恢复，并检查 EXE 和原生 DLL 的 Authenticode 签名。
+
+灾难恢复需要一致的 SQLite 索引备份、各存储卷和原有密钥。磁盘清单可重建可见快照，但 v2 目录和版本历史仍依赖原始索引。索引从清单重建期间会暂停快照垃圾回收以保留未登记数据块，待全部可见清单重建完成后自动恢复。
 
 ### 5. Flutter 客户端
 

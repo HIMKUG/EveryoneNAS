@@ -14,6 +14,12 @@ pub mod path_norm;
 pub mod protocol;
 pub mod woff2;
 
+pub use blake3::Hasher as Blake3Hasher;
+
+pub const MAX_TRANSFER_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const TRANSFER_IDLE_TIMEOUT_SECS: i64 = 86_400;
+pub const TRANSFER_STAGING_RESET: &str = "transfer_staging_reset";
+
 pub use chunker::{
     blake3_hash, blake3_hash_reader, chunk_bytes, chunk_stream, compress_zstd, decompress_zstd,
     is_incompressible_extension, pack_chunk, pack_chunk_adaptive_with_context,

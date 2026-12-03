@@ -65,6 +65,9 @@ pub struct VaultStore {
     /// GC and snapshot publication exclude chunk reads and writes. Per-prefix chunk locks
     /// keep unrelated uploads parallel while serializing work on the same content hash.
     write_lock: RwLock<()>,
+    // Acquire this before write_lock when publishing a snapshot/catalog or expiring data.
+    // Hash verification can run alongside uploads while keeping GC away from its inputs.
+    retention_lock: RwLock<()>,
     chunk_locks: [Mutex<()>; 256],
 }
 
@@ -73,8 +76,21 @@ impl VaultStore {
         Self {
             db,
             write_lock: RwLock::new(()),
+            retention_lock: RwLock::new(()),
             chunk_locks: std::array::from_fn(|_| Mutex::new(())),
         }
+    }
+
+    pub(crate) fn protect_chunk_references(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        self.retention_lock
+            .read()
+            .map_err(|_| LanVaultError::InvalidState("vault retention lock poisoned".into()))
+    }
+
+    pub(crate) fn lock_expiration(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.retention_lock
+            .write()
+            .map_err(|_| LanVaultError::InvalidState("vault retention lock poisoned".into()))
     }
 
     pub fn with_write_lock<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -518,6 +534,24 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Size-level variant used by routine index recovery. It avoids re-reading and
+    /// re-hashing the whole vault on every start; the scrubber still verifies content.
+    pub fn validate_snapshot_chunk_sizes(
+        &self,
+        vault_id: &str,
+        hashes: &[[u8; 32]],
+    ) -> Result<()> {
+        for hash in hashes {
+            if !self.has_intact_chunk(vault_id, hash)? {
+                return Err(LanVaultError::NotFound(format!(
+                    "chunk {} in vault {vault_id}",
+                    hex::encode(hash)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// O(1) 轻量级块完整性检查：验证索引记录与磁盘文件长度，避免快照提交时全盘重读和重复 BLAKE3 导致超时。
     pub fn has_intact_chunk(&self, vault_id: &str, hash: &[u8; 32]) -> Result<bool> {
         let Some(vault) = self.db.get_vault(vault_id)? else {
@@ -713,7 +747,7 @@ impl VaultStore {
 
     /// O(1) `stat` 层面的"块已完整落盘"判断（配额与去重快路径用，不做整块回读）。
     ///
-    /// 校验的是**文件长度等于存储字节数**，而不只是"文件存在"：去掉逐块 `fsync` 之后，
+    /// 校验的是**文件长度等于存储字节数**，而不只是"文件存在"：旧版缺少逐块 `fsync` 屏障时，
     /// 断电可能留下被截断的文件，只判断存在会把唯一的好副本判成"已存在"而跳过重传。
     fn chunk_intact_on_pool(
         &self,
@@ -799,73 +833,146 @@ fn ensure_volume_layout(root: &Path) -> Result<()> {
 }
 
 fn write_vault_meta_atomic(root: &Path, meta: &VaultMetaFile) -> Result<()> {
-    let payload = serde_json::to_vec_pretty(meta)?;
-    let tmp_path = root
-        .join("staging")
-        .join(format!("vault.meta.{}.tmp", Uuid::new_v4()));
-    let final_path = root.join("vault.meta.json");
-
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-    }
-    // Windows 上偶发杀毒软件扫描短暂锁住新目录项，短退避重试并在内容寻址已落盘时幂等放行。
-    let mut last_err = None;
-    for attempt in 0..4u32 {
-        match fs::rename(&tmp_path, &final_path) {
-            Ok(()) => {
-                last_err = None;
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
-                last_err = Some(err);
-                std::thread::sleep(std::time::Duration::from_millis(25u64 << attempt));
-            }
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-        }
-    }
-    if let Some(err) = last_err {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+    write_durable_file(
+        root,
+        &root.join("vault.meta.json"),
+        &serde_json::to_vec_pretty(meta)?,
+    )?;
+    #[cfg(unix)]
+    if let Some(parent) = root.parent().filter(|path| !path.as_os_str().is_empty()) {
+        File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
 
-/// Computes `<root>/chunks/<first_2_hex>/<full_hex>`.
+/// Computes the path of a content-addressed chunk.
 pub fn chunk_file_path(volume_root: &Path, hash_hex: &str) -> PathBuf {
     let bucket = hash_hex.get(..2).unwrap_or("00");
     volume_root.join("chunks").join(bucket).join(hash_hex)
 }
 
 fn write_chunk_atomic(volume_root: &Path, hash_hex: &str, bytes: &[u8]) -> Result<()> {
-    let staging_dir = volume_root.join("staging");
-    let final_path = chunk_file_path(volume_root, hash_hex);
-    let bucket_dir = final_path
+    write_durable_file(volume_root, &chunk_file_path(volume_root, hash_hex), bytes)
+}
+
+pub(crate) fn write_durable_file(root: &Path, destination: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = destination
         .parent()
-        .ok_or_else(|| LanVaultError::InvalidInput("chunk path has no parent".to_string()))?;
-    // Two `create_dir_all` calls per chunk dominated small-chunk ingest; the bucket exists
-    // after the first write in that 256-way prefix, so only create what is missing.
-    if !bucket_dir.exists() {
-        fs::create_dir_all(bucket_dir)?;
+        .ok_or_else(|| LanVaultError::InvalidInput("storage file has no parent".into()))?;
+    let staging = root.join("staging");
+    let temporary = staging.join(format!("{}.tmp", Uuid::new_v4()));
+    // Vault creation establishes staging on the intended volume. If it disappears,
+    // fail the write instead of recreating the layout at an unmounted path.
+    let mut file = File::create_new(&temporary)?;
+    let outcome = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if !directory.is_dir() {
+            fs::create_dir_all(directory)?;
+        }
+        for attempt in 0..4 {
+            match rename_storage_file(&temporary, destination, true) {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25 << attempt));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        #[cfg(unix)]
+        {
+            // Persist the final name and any newly made bucket/manifests directory entries.
+            for parent in directory.ancestors().take_while(|path| path.starts_with(root)) {
+                File::open(parent)?.sync_all()?;
+            }
+            File::open(staging)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        if let Err(error) = fs::remove_file(&temporary) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, "failed to clean up staged storage write");
+            }
+        }
     }
-    if !staging_dir.exists() {
-        fs::create_dir_all(&staging_dir)?;
+    outcome
+}
+
+pub(crate) fn publish_received_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    rename_storage_file(temporary, destination, false)?;
+    sync_received_directory(destination)
+}
+
+pub(crate) fn sync_received_directory(destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(destination.parent().expect("received file has a parent"))?.sync_all()?;
+    #[cfg(windows)]
+    let _ = destination;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rename_storage_file(temporary: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
+    if replace {
+        fs::rename(temporary, destination)
+    } else {
+        // A same-filesystem link publishes the verified inode without replacing an
+        // existing file. Transfer finalization removes the staging name after commit.
+        match fs::hard_link(temporary, destination) {
+            Err(error) if matches!(error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) =>
+            {
+                // Removable filesystems such as FAT lack hard links. The caller
+                // holds the receive-directory lock; create the target first so an
+                // unrelated process cannot win the name check/rename race.
+                match fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(destination)
+                {
+                    Ok(_) => match fs::rename(temporary, destination) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let _ = fs::remove_file(destination);
+                            Err(error)
+                        }
+                    },
+                    Err(claim_error) => Err(claim_error),
+                }
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn rename_storage_file(temporary: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
 
-    // Chunk payloads are content-addressed and BLAKE3-verified on every read plus by the
-    // Bit-Rot scrubber, so per-chunk `fsync` only bought latency (~1 disk flush per MiB).
-    // Landing in the page cache and renaming atomically is what lets a 2.5 GbE link be the
-    // bottleneck instead of the spindle; a torn file after power loss is detected and healed.
-    let tmp_path = staging_dir.join(format!("{}.{}.tmp", hash_hex, Uuid::new_v4()));
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
+    let temporary = fs::canonicalize(temporary)?;
+    let destination = fs::canonicalize(destination.parent().expect("storage file has a parent"))?
+        .join(destination.file_name().expect("storage file has a name"));
+    let source: Vec<_> = temporary.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<_> = destination.as_os_str().encode_wide().chain([0]).collect();
+    // Both buffers are NUL-terminated and remain valid during the synchronous move.
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace {
+        flags |= MOVEFILE_REPLACE_EXISTING;
     }
-    fs::rename(&tmp_path, &final_path)?;
+    let renamed = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) };
+    if renamed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 

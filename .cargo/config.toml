@@ -4,11 +4,8 @@
 jobs = 16
 
 [target.x86_64-pc-windows-msvc]
-# 本机极限性能构建（AVX2/FMA/AES-NI 等指令集全开）与 MSVC 链接器死代码/重复段折叠。
-# 如需跨机分发至不同 x86_64 CPU 主机，请将 "-C", "target-cpu=native" 替换为：
-# "-C", "target-feature=+avx2,+fma,+bmi2"
+# 发布件使用 Rust 的通用 x86-64 基线，保留 MSVC 链接器的死代码和重复段折叠。
 rustflags = [
-    "-C", "target-cpu=native",
     "-C", "link-arg=/OPT:REF",
     "-C", "link-arg=/OPT:ICF",
 ]

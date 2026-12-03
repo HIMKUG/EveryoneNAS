@@ -51,12 +51,6 @@ pub use crate::api_v2::*;
 /// 默认服务端监听端口（对齐 `ARCHITECTURE_CONTRACTS.md` §3.1）。
 const DEFAULT_SERVER_PORT: u16 = 7842;
 
-/// 优雅重启最大排空等待时间（3 秒，对齐契约 §3.1 路由 4）。
-const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// 服务端启动绑定超时时间。
-const SERVER_BIND_TIMEOUT: Duration = Duration::from_secs(10);
-
 const SETTING_ROLE_MODE: &str = "role_mode";
 const SETTING_VAULT_MASTER_KEY_HEX: &str = "vault_master_key_hex";
 const SETTING_POWER_POLICY_JSON: &str = "power_network_policy";
@@ -148,7 +142,7 @@ struct LocalServerHandle {
     password_hash: [u8; 32],
     app_state: Option<Arc<lanvault_server::web::AppState>>,
     stop_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: JoinHandle<lanvault_core::Result<()>>,
 }
 
 /// 受单一异步互斥锁保护的三态模式与本地服务生命周期状态，杜绝并发竞态。
@@ -1408,23 +1402,19 @@ async fn stop_local_server_gracefully(lifecycle: &mut LifecycleState) -> Result<
     if let Some(mut handle) = lifecycle.server_handle.take() {
         let _ = handle.stop_tx.send(true);
 
-        if tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, &mut handle.task)
-            .await
-            .is_err()
-        {
-            warn!(
-                vault = %handle.vault_path.display(),
-                "local LanVault server did not exit within 3s drain window; aborting task"
-            );
-            handle.task.abort();
-        }
-
-        if handle.db_path.exists() {
-            let db = Database::shared(&handle.db_path).with_context(|| {
-                format!("failed to open SQLite at {}", handle.db_path.display())
-            })?;
-            db.wal_checkpoint_truncate()
-                .context("failed to execute WAL checkpoint during server shutdown")?;
+        match tokio::time::timeout(lanvault_server::SERVER_SHUTDOWN_TIMEOUT, &mut handle.task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                // The server is stopped either way; log it without failing the stop.
+                error!(error = %err, "local LanVault server exited with an error during shutdown");
+            }
+            Ok(Err(err)) => {
+                error!(error = %err, "local LanVault shutdown task failed to join");
+            }
+            Err(_) => {
+                lifecycle.server_handle = Some(handle);
+                bail!("local LanVault server is still shutting down");
+            }
         }
 
         info!(
@@ -2203,22 +2193,18 @@ async fn start_local_server_internal(
                 }
                 Err(err) => {
                     error!(error = %err, "local LanVault server exited with error");
-                    break;
+                    return Err(err);
                 }
             }
         }
+        Ok(())
     });
 
-    let bound_addr = match tokio::time::timeout(SERVER_BIND_TIMEOUT, bound_rx).await {
-        Ok(Ok(addr)) => addr,
-        Ok(Err(_)) => {
-            task.abort();
-            bail!("local LanVault server failed to bind or exited during startup");
-        }
-        Err(_) => {
-            let _ = stop_tx.send(true);
-            task.abort();
-            bail!("timed out waiting for local LanVault server to bind");
+    let bound_addr = match bound_rx.await {
+        Ok(addr) => addr,
+        Err(err) => {
+            task.await.context("local LanVault startup task failed to join")??;
+            return Err(err).context("local LanVault server exited before binding a port");
         }
     };
     let app_state = app_state_rx.await.ok();
@@ -4687,17 +4673,21 @@ pub async fn push_clipboard_file(
         .clone()
         .ok_or_else(|| anyhow!("no paired peer session active for clipboard file push"))?;
 
-    let target_label = target_device_id
-        .as_deref()
-        .map(str::to_string)
-        .unwrap_or_else(|| peer.device_id.clone());
+    if target_device_id.as_deref().is_some_and(|target| target != peer.device_id) {
+        bail!("the requested file-transfer target is not the active peer");
+    }
+    let target_label = peer.device_id.clone();
     let transfer_client = lanvault_client::ResumableFileTransferClient::new(
         peer.endpoint_base_url.clone(),
         peer.session_cookie.clone(),
         peer.fingerprint,
     )?;
     let send_res = transfer_client
-        .send_file_resumable(Path::new(&trimmed_path))
+        .send_file_resumable_with_state(
+                Path::new(&trimmed_path),
+                &state.client_db,
+                &peer.device_id,
+            )
         .await;
     if matches!(
         send_res,
@@ -4710,7 +4700,11 @@ pub async fn push_clipboard_file(
             renewed.fingerprint,
         )?;
         retry_client
-            .send_file_resumable(Path::new(&trimmed_path))
+            .send_file_resumable_with_state(
+                Path::new(&trimmed_path),
+                &state.client_db,
+                &peer.device_id,
+            )
             .await?;
     } else {
         send_res?;
@@ -5017,7 +5011,7 @@ pub async fn restore_snapshot(
                         "{}/api/vaults/{}/chunks/{}",
                         peer.endpoint_base_url, remote.vault_id, hash_hex
                     );
-                    let mut cresp_opt = None;
+                    let mut received_chunk = None;
                     for attempt in 1..=4u32 {
                         let mut creq = http.get(&chunk_url);
                         if let Some(ref cookie) = peer.session_cookie {
@@ -5025,8 +5019,27 @@ pub async fn restore_snapshot(
                         }
                         match creq.send().await {
                             Ok(response) if response.status().is_success() => {
-                                cresp_opt = Some(response);
-                                break;
+                                let compression = if response.headers()
+                                    .get("x-lanvault-encoding")
+                                    .and_then(|value| value.to_str().ok())
+                                    .is_some_and(|encoding| encoding.ends_with("+raw"))
+                                {
+                                    lanvault_core::ChunkCompression::Raw
+                                } else {
+                                    lanvault_core::ChunkCompression::Zstd
+                                };
+                                match response.bytes().await {
+                                    Ok(stored) => {
+                                        received_chunk = Some((stored, compression));
+                                        break;
+                                    }
+                                    Err(_) if attempt < 4 => {
+                                        tokio::time::sleep(Duration::from_millis(
+                                            400u64 << (attempt - 1),
+                                        )).await;
+                                    }
+                                    Err(error) => return Err(error.into()),
+                                }
                             }
                             Ok(response)
                                 if matches!(
@@ -5053,20 +5066,9 @@ pub async fn restore_snapshot(
                             Err(err) => return Err(err.into()),
                         }
                     }
-                    let response = cresp_opt.ok_or_else(|| {
+                    let (stored, comp) = received_chunk.ok_or_else(|| {
                         anyhow!("failed to download chunk {hash_hex} after retries")
                     })?;
-                    let enc_hdr = response
-                        .headers()
-                        .get("x-lanvault-encoding")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or("xchacha20poly1305+zstd");
-                    let comp = if enc_hdr.ends_with("+raw") {
-                        lanvault_core::ChunkCompression::Raw
-                    } else {
-                        lanvault_core::ChunkCompression::Zstd
-                    };
-                    let stored = response.bytes().await?;
                     let plain = lanvault_core::unpack_chunk_with_compression(
                         &stored,
                         &hash,
