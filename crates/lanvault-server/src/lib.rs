@@ -8,7 +8,7 @@ mod tls;
 pub mod vault;
 pub mod web;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,7 +31,7 @@ use crate::auth::AuthManager;
 use crate::gc::{GarbageCollector, GfsPolicy};
 use crate::scrub::{BitRotAlertEvent, BitRotScrubber};
 use crate::vault::{unix_timestamp_secs, VaultStore};
-use crate::web::{build_router, AppState, WsServerEvent};
+use crate::web::{build_router, ActiveChunkWriteGuard, AppState, WsServerEvent};
 
 /// Periodic background GFS snapshot GC interval (6 hours).
 const GC_INTERVAL_SECS: u64 = 6 * 3600;
@@ -41,6 +41,10 @@ const SCRUB_INTERVAL_SECS: u64 = 24 * 3600;
 const SCRUB_CHECK_INTERVAL_SECS: u64 = 30 * 60;
 const SCRUB_LAST_RUN_SETTING: &str = "scrub_last_run_unix_secs";
 const INDEX_RECOVERY_SETTING: &str = "index_recovery_version";
+const INDEX_REBUILT_SETTING: &str = "index_rebuilt_from_manifests";
+
+/// Host-side allowance for draining writes, checkpointing SQLite, and closing the listener.
+pub const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reason why the LanVault HTTP/WS server exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +188,7 @@ pub async fn serve_with_shutdown_and_state(
         let metadata_path = vault_root.join("vault.meta.json");
         if metadata_path.exists() {
             let meta = VaultStore::read_vault_meta(&vault_root)?;
+            db.set_setting(INDEX_REBUILT_SETTING, "1")?;
             let vault = VaultRecord {
                 vault_id: meta.vault_id.clone(),
                 name: meta.name.clone(),
@@ -218,13 +223,7 @@ pub async fn serve_with_shutdown_and_state(
             )?;
         }
     }
-    if db.get_setting(INDEX_RECOVERY_SETTING)?.as_deref() != Some("1") {
-        if recover_index_from_volumes(&db, &vault_root)? {
-            db.set_setting(INDEX_RECOVERY_SETTING, "1")?;
-        } else {
-            warn!("index recovery was incomplete and will be retried on next startup");
-        }
-    }
+    let gc_allowed = recover_index_for_startup(&db, &vault_store)?;
 
     let identity = Arc::new(DeviceIdentity::load_or_generate(
         &vault_root.join("device.key"),
@@ -282,9 +281,6 @@ pub async fn serve_with_shutdown_and_state(
     let local_addr = tcp.local_addr()?;
     let lan_ip = detect_lan_ipv4();
     let listener = tls::LanListener::new(tcp, &identity, IpAddr::V4(lan_ip))?;
-    if let Some(tx) = bound_addr_tx {
-        let _ = tx.send(local_addr);
-    }
     let lan_ip = lan_ip.to_string();
 
     let mdns_handle = match MdnsRegistrar::register(DiscoveryAnnouncement {
@@ -353,9 +349,17 @@ pub async fn serve_with_shutdown_and_state(
             let store_clone = Arc::clone(&gc_store);
             let state_clone = Arc::clone(&gc_state);
             let run_res = tokio::task::spawn_blocking(move || -> Result<()> {
+                let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state_clone));
+                if !state_clone.accepting_tasks.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 let now = unix_timestamp_secs();
                 if let Err(error) = state_clone.reclaim_expired_transfers(now) {
                     warn!(%error, "transfer cleanup failed");
+                }
+                // An unindexed snapshot may still reference chunks with a zero refcount.
+                if !gc_allowed {
+                    return Ok(());
                 }
                 let last_run = db_clone
                     .get_setting(GC_LAST_RUN_SETTING)?
@@ -365,7 +369,12 @@ pub async fn serve_with_shutdown_and_state(
                     return Ok(());
                 }
                 let collector = GarbageCollector::new(Arc::clone(&db_clone), store_clone);
+                let mut all_vaults_succeeded = true;
                 for vault in db_clone.list_vaults()? {
+                    if !state_clone.accepting_tasks.load(Ordering::SeqCst) {
+                        all_vaults_succeeded = false;
+                        break;
+                    }
                     match collector.run_gc(&vault.vault_id, now, GfsPolicy::default()) {
                         Ok(report) => info!(
                             vault_id = %vault.vault_id,
@@ -374,24 +383,32 @@ pub async fn serve_with_shutdown_and_state(
                             reclaimed_bytes = report.reclaimed_bytes,
                             "periodic GFS garbage collection completed"
                         ),
-                        Err(err) => warn!(
-                            vault_id = %vault.vault_id,
-                            "periodic GFS garbage collection failed: {err}"
-                        ),
+                        Err(err) => {
+                            all_vaults_succeeded = false;
+                            warn!(
+                                vault_id = %vault.vault_id,
+                                "periodic GFS garbage collection failed: {err}"
+                            );
+                        }
                     }
                 }
-                db_clone.set_setting(GC_LAST_RUN_SETTING, &now.to_string())?;
+                if all_vaults_succeeded {
+                    db_clone.set_setting(GC_LAST_RUN_SETTING, &now.to_string())?;
+                }
                 Ok(())
             })
             .await;
-            if let Err(err) = run_res {
-                warn!("periodic GC task join error: {err}");
+            match run_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!("periodic GC failed: {err}"),
+                Err(err) => warn!("periodic GC task join error: {err}"),
             }
         }
     });
 
     let scrub_db = Arc::clone(&db);
     let scrubber_task = Arc::clone(&scrubber);
+    let scrub_state = Arc::clone(&state);
     let scrub_task = tokio::spawn(async move {
         let interval_dur = Duration::from_secs(SCRUB_CHECK_INTERVAL_SECS);
         let mut ticker = tokio::time::interval(interval_dur);
@@ -400,36 +417,49 @@ pub async fn serve_with_shutdown_and_state(
             ticker.tick().await;
             let db_clone = Arc::clone(&scrub_db);
             let scrubber_clone = Arc::clone(&scrubber_task);
+            let state_clone = Arc::clone(&scrub_state);
             let result = tokio::task::spawn_blocking(move || -> Result<()> {
-                let now = unix_timestamp_secs();
-                let last_run = db_clone
-                    .get_setting(SCRUB_LAST_RUN_SETTING)?
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(0);
-                if now.saturating_sub(last_run) < SCRUB_INTERVAL_SECS as i64 {
+                let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state_clone));
+                if !state_clone.accepting_tasks.load(Ordering::SeqCst) {
                     return Ok(());
                 }
+                let now = unix_timestamp_secs();
                 for vault in db_clone.list_vaults()? {
+                    if !state_clone.accepting_tasks.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let last_run_key = format!("{SCRUB_LAST_RUN_SETTING}:{}", vault.vault_id);
+                    let last_run = db_clone
+                        .get_setting(&last_run_key)?
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if now.saturating_sub(last_run) < SCRUB_INTERVAL_SECS as i64 {
+                        continue;
+                    }
                     match scrubber_clone.run_scrub(&vault.vault_id) {
-                        Ok(report) => info!(
-                            vault_id = %vault.vault_id,
-                            checked = report.checked_chunks,
-                            corrupted = report.corrupted_chunks,
-                            healed = report.healed_chunks,
-                            "periodic bit-rot scrub completed"
-                        ),
+                        Ok(report) => {
+                            db_clone.set_setting(&last_run_key, &unix_timestamp_secs().to_string())?;
+                            info!(
+                                vault_id = %vault.vault_id,
+                                checked = report.checked_chunks,
+                                corrupted = report.corrupted_chunks,
+                                healed = report.healed_chunks,
+                                "periodic bit-rot scrub completed"
+                            );
+                        }
                         Err(err) => warn!(
                             vault_id = %vault.vault_id,
-                            "periodic bit-rot scrub failed: {err}"
+                            "periodic bit-rot scrub failed and will retry: {err}"
                         ),
                     }
                 }
-                db_clone.set_setting(SCRUB_LAST_RUN_SETTING, &now.to_string())?;
                 Ok(())
             })
             .await;
-            if let Err(err) = result {
-                warn!("periodic scrub task join error: {err}");
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!("periodic scrub failed: {err}"),
+                Err(err) => warn!("periodic scrub task join error: {err}"),
             }
         }
     });
@@ -440,6 +470,7 @@ pub async fn serve_with_shutdown_and_state(
     let graceful_restart = Arc::new(AtomicBool::new(false));
     let graceful_restart_flag = Arc::clone(&graceful_restart);
     let state_for_shutdown = Arc::clone(&state);
+    let (shutdown_result_tx, shutdown_result_rx) = oneshot::channel();
     let terminate_signal = async {
         #[cfg(unix)]
         {
@@ -458,29 +489,30 @@ pub async fn serve_with_shutdown_and_state(
         tokio::select! {
             _ = restart_notify.notified() => {
                 graceful_restart_flag.store(true, Ordering::SeqCst);
-                info!("graceful restart signal received; stopping Axum listener");
+                info!("graceful restart signal received; draining writes");
             }
             _ = shutdown_rx => {
                 info!("external shutdown signal received; draining active tasks and checkpointing WAL");
-                Arc::clone(&state_for_shutdown).execute_graceful_restart().await;
             }
             _ = terminate_signal => {
                 info!("SIGTERM received; draining active tasks and checkpointing WAL");
-                Arc::clone(&state_for_shutdown).execute_graceful_restart().await;
             }
             _ = tokio::signal::ctrl_c() => {
                 info!("Ctrl-C received; draining active tasks and checkpointing WAL");
-                Arc::clone(&state_for_shutdown).execute_graceful_restart().await;
             }
         }
+        let _ = shutdown_result_tx.send(state_for_shutdown.execute_graceful_restart().await);
     };
 
-    axum::serve(
+    if let Some(tx) = bound_addr_tx {
+        let _ = tx.send(local_addr);
+    }
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<tls::LanConnectionInfo>(),
     )
     .with_graceful_shutdown(shutdown_signal)
-    .await?;
+    .await;
 
     gc_task.abort();
     scrub_task.abort();
@@ -490,11 +522,29 @@ pub async fn serve_with_shutdown_and_state(
         let _ = reg.shutdown();
     }
 
-    if graceful_restart.load(Ordering::SeqCst) {
-        Ok(ServerExitReason::GracefulRestart)
-    } else {
-        Ok(ServerExitReason::Stopped)
+    let restarting = graceful_restart.load(Ordering::SeqCst);
+    let shutdown_result = shutdown_result_rx.await.map_err(|_| {
+        LanVaultError::InvalidState("server listener stopped before reporting shutdown".into())
+    });
+    if let Err(err) = &shutdown_result {
+        warn!("graceful shutdown did not complete cleanly: {err}");
     }
+
+    // A restart must stay available even when the WAL checkpoint could not be
+    // truncated: SQLite replays the WAL on the next open. A final stop reports
+    // the failure so the operator or SCM sees it.
+    let shutdown_result = shutdown_result.and_then(|inner| inner);
+    if restarting {
+        if let Err(err) = &shutdown_result {
+            warn!("continuing graceful restart despite an unclean shutdown: {err}");
+        }
+        serve_result?;
+        return Ok(ServerExitReason::GracefulRestart);
+    }
+
+    serve_result?;
+    shutdown_result?;
+    Ok(ServerExitReason::Stopped)
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,10 +556,32 @@ struct RecoveredManifest {
     device_id: String,
     root_tree_hash_hex: String,
     created_at: i64,
+    #[serde(default)]
+    retention_tier: Option<RetentionTier>,
+    #[serde(default)]
+    chunk_metadata: BTreeMap<String, RecoveryChunkMetadata>,
+    #[serde(default)]
+    encoding_checksum_hex: Option<String>,
     files: Vec<RecoveredManifestFile>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
+struct RecoveryChunkMetadata {
+    raw_size: u64,
+    compression: String,
+}
+
+fn snapshot_encoding_checksum(
+    snapshot_id: &str,
+    root_hash_hex: &str,
+    retention: RetentionTier,
+    chunks: &BTreeMap<String, RecoveryChunkMetadata>,
+) -> Result<String> {
+    let encoded = serde_json::to_vec(&(snapshot_id, root_hash_hex, retention, chunks))?;
+    Ok(hex::encode(blake3_hash(&encoded)))
+}
+
+#[derive(Debug, Deserialize)]
 struct RecoveredManifestFile {
     rel_path: String,
     size: u64,
@@ -519,21 +591,44 @@ struct RecoveredManifestFile {
     chunk_hashes_hex: Vec<String>,
 }
 
-fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> {
+fn recover_index_for_startup(db: &Database, vault_store: &VaultStore) -> Result<bool> {
+    // Older builds wrote "0" after a manifest-only rebuild. That index still
+    // cannot describe pre-existing v2 references, so both values block expiration.
+    let rebuilt = matches!(
+        db.get_setting(INDEX_REBUILT_SETTING)?.as_deref(),
+        Some("0" | "1")
+    );
+    if db.get_setting(INDEX_RECOVERY_SETTING)?.as_deref() != Some("1") {
+        if !recover_index_from_volumes(db, vault_store, rebuilt)? {
+            warn!("index recovery incomplete; garbage collection paused");
+            return Ok(false);
+        }
+        db.set_setting(INDEX_RECOVERY_SETTING, "1")?;
+    }
+    if rebuilt {
+        // v1 manifests cannot reconstruct v2 catalog references. Keep chunks until
+        // the original index can be restored, even after the manifest scan finishes.
+        warn!("garbage collection paused: manifest rebuild cannot recover catalog references");
+    }
+    Ok(!rebuilt)
+}
+
+fn recover_index_from_volumes(
+    db: &Database,
+    vault_store: &VaultStore,
+    deep_verify: bool,
+) -> Result<bool> {
     let mut processed_manifests = HashSet::new();
     let mut complete = true;
     for vault in db.list_vaults()? {
-        let mut online_volumes = 0usize;
         let mut offline_volumes = 0usize;
+        let mut online_roots = Vec::new();
         for volume in db.list_vault_volumes(&vault.vault_id)? {
             if !volume.is_online {
                 offline_volumes += 1;
-                if vault.pool_mode != PoolMode::MirrorRaid1 {
-                    complete = false;
-                }
+                complete = false;
                 continue;
             }
-            online_volumes += 1;
             let root = PathBuf::from(&volume.mount_path);
             let chunks_root = root.join("chunks");
             if let Ok(buckets) = std::fs::read_dir(&chunks_root) {
@@ -567,7 +662,12 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
             } else {
                 complete = false;
             }
+            online_roots.push(root);
+        }
 
+        // Striped pools can have a manifest on one volume and its chunks on another.
+        let mut verified_chunks = HashSet::new();
+        for root in &online_roots {
             let manifests_root = root.join("manifests");
             let manifests = match std::fs::read_dir(&manifests_root) {
                 Ok(entries) => entries,
@@ -577,16 +677,30 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                     continue;
                 }
             };
-            for entry in manifests.flatten() {
+            for entry in manifests {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        warn!(path = %manifests_root.display(), %err, "failed to enumerate recovery manifest");
+                        complete = false;
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 if path.extension().and_then(|extension| extension.to_str()) != Some("json")
                     || !processed_manifests.insert(path.clone())
                 {
                     continue;
                 }
-                let manifest: RecoveredManifest = match serde_json::from_slice(
-                    &std::fs::read(&path)?,
-                ) {
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        warn!(path = %path.display(), %err, "failed to read recovery manifest");
+                        complete = false;
+                        continue;
+                    }
+                };
+                let manifest: RecoveredManifest = match serde_json::from_slice(&bytes) {
                     Ok(manifest) => manifest,
                     Err(err) => {
                         warn!(path = %path.display(), "skipping invalid recovery manifest: {err}");
@@ -594,6 +708,31 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                         continue;
                     }
                 };
+                if manifest.vault_id != vault.vault_id
+                    || path.file_stem().and_then(|name| name.to_str())
+                        != Some(manifest.snapshot_id.as_str())
+                {
+                    warn!(path = %path.display(), "skipping manifest with inconsistent vault or snapshot ID");
+                    complete = false;
+                    continue;
+                }
+                let encoding_verified = match manifest.retention_tier {
+                    Some(retention) => {
+                        let expected = snapshot_encoding_checksum(
+                            &manifest.snapshot_id,
+                            &manifest.root_tree_hash_hex,
+                            retention,
+                            &manifest.chunk_metadata,
+                        )?;
+                        manifest.encoding_checksum_hex.as_deref() == Some(expected.as_str())
+                    }
+                    None => manifest.chunk_metadata.is_empty() && manifest.encoding_checksum_hex.is_none(),
+                };
+                if !encoding_verified {
+                    warn!(path = %path.display(), "skipping manifest with a mismatched encoding checksum");
+                    complete = false;
+                    continue;
+                }
                 let root_hash: [u8; 32] = match hex::decode(&manifest.root_tree_hash_hex)
                     .ok()
                     .and_then(|bytes| bytes.try_into().ok())
@@ -610,22 +749,10 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                 };
                 let mut hashes = Vec::new();
                 let mut canonical = Vec::new();
-                for hash_hex in manifest
-                    .files
-                    .iter()
-                    .flat_map(|file| file.chunk_hashes_hex.iter())
-                {
-                    let Ok(hash) = hex::decode(hash_hex) else {
-                        continue;
-                    };
-                    let Ok(hash) = <Vec<u8> as TryInto<[u8; 32]>>::try_into(hash) else {
-                        continue;
-                    };
-                    hashes.push(hash);
-                }
-                let mut files = manifest.files.clone();
+                let mut files: Vec<_> = manifest.files.iter().collect();
                 files.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
-                for file in &files {
+                let mut invalid_chunk_hash = false;
+                'verify_manifest: for file in files {
                     canonical.extend_from_slice(file.rel_path.as_bytes());
                     canonical.push(0);
                     canonical.extend_from_slice(&file.size.to_le_bytes());
@@ -634,12 +761,15 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                         let hash: Option<[u8; 32]> = hex::decode(hash_hex)
                             .ok()
                             .and_then(|bytes| bytes.try_into().ok());
-                        if let Some(hash) = hash {
-                            canonical.extend_from_slice(&hash);
-                        }
+                        let Some(hash) = hash else {
+                            invalid_chunk_hash = true;
+                            break 'verify_manifest;
+                        };
+                        canonical.extend_from_slice(&hash);
+                        hashes.push(hash);
                     }
                 }
-                if blake3_hash(&canonical) != root_hash {
+                if invalid_chunk_hash || blake3_hash(&canonical) != root_hash {
                     warn!(
                         path = %path.display(),
                         "skipping manifest whose root hash does not match its contents"
@@ -647,19 +777,65 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                     complete = false;
                     continue;
                 }
+                // An earlier pass already imported this snapshot; re-checking every chunk
+                // would turn each restart into a full read of the vault.
+                let already_indexed = db
+                    .get_snapshot(&manifest.snapshot_id)?
+                    .is_some_and(|snapshot| {
+                        snapshot.vault_id == manifest.vault_id
+                            && snapshot.root_tree_hash == root_hash
+                    });
+                if already_indexed {
+                    continue;
+                }
                 hashes.sort_unstable();
                 hashes.dedup();
-                if hashes.iter().any(|hash| {
-                    db.get_chunk(&manifest.vault_id, hash)
-                        .map(|chunk| chunk.is_none())
-                        .unwrap_or(true)
-                }) {
+                let unverified: Vec<_> = hashes
+                    .iter()
+                    .copied()
+                    .filter(|hash| !verified_chunks.contains(hash))
+                    .collect();
+                let chunk_check = if deep_verify {
+                    vault_store
+                        .validate_snapshot_chunks(&vault.vault_id, &unverified)
+                        .map_err(|err| err.to_string())
+                } else {
+                    // Routine restarts use size-level integrity; the scrubber still runs the
+                    // full BLAKE3 pass in the background.
+                    vault_store
+                        .validate_snapshot_chunk_sizes(&vault.vault_id, &unverified)
+                        .map_err(|err| err.to_string())
+                };
+                if let Err(reason) = chunk_check {
                     warn!(
                         path = %path.display(),
-                        "skipping manifest with missing chunks"
+                        deep_verify,
+                        %reason,
+                        "skipping manifest with unreadable or damaged chunks"
                     );
                     complete = false;
                     continue;
+                }
+                verified_chunks.extend(unverified);
+                let mut missing_chunk_metadata = false;
+                let mut recovered_encodings = Vec::new();
+                for hash in &hashes {
+                    if let Some(metadata) = manifest.chunk_metadata.get(&hex::encode(hash)) {
+                        recovered_encodings.push((
+                            *hash,
+                            metadata.raw_size,
+                            metadata.compression.as_str(),
+                        ));
+                    } else if db
+                        .get_chunk(&manifest.vault_id, hash)?
+                        .is_none_or(|chunk| chunk.raw_size == 0)
+                    {
+                        missing_chunk_metadata = true;
+                    }
+                }
+                if missing_chunk_metadata {
+                    complete = false;
+                    warn!(path = %path.display(), "legacy manifest lacks chunk encoding metadata");
                 }
                 if db.get_trusted_peer(&manifest.device_id)?.is_none() {
                     db.upsert_trusted_peer(&TrustedPeer {
@@ -674,17 +850,19 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                         revoked_at: Some(manifest.created_at),
                     })?;
                 }
+                let retention_tier = match manifest.retention_tier {
+                    Some(tier) => tier,
+                    None => db
+                        .get_snapshot(&manifest.snapshot_id)?
+                        .map_or(RetentionTier::Daily, |snapshot| snapshot.retention_tier),
+                };
                 let record = SnapshotRecord {
                     snapshot_id: manifest.snapshot_id,
                     vault_id: manifest.vault_id,
-                    rule_id: if manifest.rule_id.is_empty() {
-                        "legacy".to_string()
-                    } else {
-                        manifest.rule_id
-                    },
+                    rule_id: manifest.rule_id,
                     device_id: manifest.device_id,
                     root_tree_hash: root_hash,
-                    retention_tier: RetentionTier::Daily,
+                    retention_tier,
                     file_count: manifest.files.len() as u64,
                     total_bytes: manifest
                         .files
@@ -692,19 +870,28 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
                         .fold(0u64, |total, file| total.saturating_add(file.size)),
                     created_at: manifest.created_at,
                 };
-                db.insert_snapshot_with_chunks(&record, &hashes)?;
+                match db.insert_recovered_snapshot(&record, &hashes, &recovered_encodings) {
+                    Ok(_) => {}
+                    Err(
+                        err @ (LanVaultError::InvalidInput(_)
+                        | LanVaultError::InvalidState(_)
+                        | LanVaultError::NotFound(_)),
+                    ) => {
+                        complete = false;
+                        warn!(path = %path.display(), %err, "skipping inconsistent recovery manifest");
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
-        if vault.pool_mode == PoolMode::MirrorRaid1 && offline_volumes > 0 {
-            if online_volumes == 0 {
-                complete = false;
-            } else {
-                warn!(
-                    vault_id = %vault.vault_id,
-                    offline_volumes,
-                    "mirror_raid1 recovery completed with degraded redundancy (offline mirror volume)"
-                );
-            }
+        if online_roots.is_empty() {
+            complete = false;
+        } else if vault.pool_mode == PoolMode::MirrorRaid1 && offline_volumes > 0 {
+            warn!(
+                vault_id = %vault.vault_id,
+                offline_volumes,
+                "recovered visible snapshots; will retry when offline mirror volumes return"
+            );
         }
         let actual_bytes = db
             .list_all_chunks(&vault.vault_id)?
@@ -712,7 +899,6 @@ fn recover_index_from_volumes(db: &Database, vault_root: &Path) -> Result<bool> 
             .fold(0u64, |total, chunk| total.saturating_add(chunk.stored_size));
         db.set_vault_used_bytes(&vault.vault_id, actual_bytes)?;
     }
-    let _ = vault_root;
     Ok(complete)
 }
 
@@ -778,30 +964,31 @@ mod tests {
     use lanvault_core::VolumeRole;
 
     #[test]
-    fn mirror_recovery_is_complete_when_online_mirror_has_all_data() {
-        let dir = std::env::temp_dir().join(format!(
-            "lanvault_mirror_recovery_test_{}_{}",
-            std::process::id(),
-            unix_timestamp_secs()
-        ));
+    fn mirror_recovery_restores_visible_snapshots_but_waits_for_offline_volume() {
+        assert_pool_index_recovery(PoolMode::MirrorRaid1);
+    }
+
+    #[test]
+    fn striped_recovery_loads_all_volumes_before_resolving_manifests() {
+        assert_pool_index_recovery(PoolMode::Striped);
+    }
+
+    fn assert_pool_index_recovery(pool_mode: PoolMode) {
+        let dir = std::env::temp_dir().join(format!("lanvault_recovery_{}", uuid::Uuid::new_v4()));
         let online_root = dir.join("disk_a");
-        let offline_root = dir.join("disk_b_missing");
-        std::fs::create_dir_all(online_root.join("chunks").join("00")).unwrap();
+        let second_root = dir.join("disk_b");
+        let striped = pool_mode == PoolMode::Striped;
+        let chunk_root = if striped { &second_root } else { &online_root };
+        std::fs::create_dir_all(online_root.join("chunks")).unwrap();
         std::fs::create_dir_all(online_root.join("manifests")).unwrap();
 
         let chunk_data = b"hello mirror chunk";
         let chunk_hash = blake3_hash(chunk_data);
         let chunk_hex = hex::encode(chunk_hash);
-        std::fs::write(
-            online_root.join("chunks").join(&chunk_hex[..2]).join(&chunk_hex),
-            chunk_data,
-        )
-        .or_else(|_| {
-            let bucket = online_root.join("chunks").join(&chunk_hex[..2]);
-            std::fs::create_dir_all(&bucket)?;
-            std::fs::write(bucket.join(&chunk_hex), chunk_data)
-        })
-        .unwrap();
+        let bucket = chunk_root.join("chunks").join(&chunk_hex[..2]);
+        std::fs::create_dir_all(&bucket).unwrap();
+        let chunk_path = bucket.join(&chunk_hex);
+        std::fs::write(&chunk_path, chunk_data).unwrap();
 
         let rel_path = "doc.txt";
         let mut canonical = Vec::new();
@@ -811,6 +998,13 @@ mod tests {
         canonical.extend_from_slice(&0i64.to_le_bytes());
         canonical.extend_from_slice(&chunk_hash);
         let root_hash_hex = hex::encode(blake3_hash(&canonical));
+        let chunk_metadata = BTreeMap::from([(
+            chunk_hex.clone(),
+            RecoveryChunkMetadata { raw_size: chunk_data.len() as u64, compression: "raw".into() },
+        )]);
+        let encoding_checksum_hex =
+            snapshot_encoding_checksum("snap-mirror-1", &root_hash_hex, RetentionTier::Weekly, &chunk_metadata)
+                .unwrap();
 
         let manifest_json = serde_json::json!({
             "snapshot_id": "snap-mirror-1",
@@ -819,6 +1013,9 @@ mod tests {
             "device_id": "lv-dev1",
             "root_tree_hash_hex": root_hash_hex,
             "created_at": 1_700_000_000i64,
+            "retention_tier": RetentionTier::Weekly,
+            "chunk_metadata": chunk_metadata,
+            "encoding_checksum_hex": encoding_checksum_hex,
             "files": [{
                 "rel_path": rel_path,
                 "size": chunk_data.len(),
@@ -832,12 +1029,13 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::open(&dir.join("index.db")).unwrap();
+        let db = Arc::new(Database::open(dir.join("index.db")).unwrap());
+        let store = VaultStore::new(Arc::clone(&db));
         db.insert_vault(
             &VaultRecord {
                 vault_id: "v-mirror".to_string(),
                 name: "Mirror".to_string(),
-                pool_mode: PoolMode::MirrorRaid1,
+                pool_mode,
                 quota_bytes: 1024 * 1024,
                 used_bytes: 0,
                 e2ee_enabled: false,
@@ -849,24 +1047,60 @@ mod tests {
                     vault_id: "v-mirror".to_string(),
                     mount_path: online_root.to_string_lossy().into_owned(),
                     volume_guid: None,
-                    role: VolumeRole::Primary,
+                    role: if striped { VolumeRole::PoolExt } else { VolumeRole::Primary },
                     is_online: true,
                 },
                 VaultVolumeRecord {
                     volume_id: "vol-2".to_string(),
                     vault_id: "v-mirror".to_string(),
-                    mount_path: offline_root.to_string_lossy().into_owned(),
+                    mount_path: second_root.to_string_lossy().into_owned(),
                     volume_guid: None,
-                    role: VolumeRole::Mirror,
-                    is_online: false,
+                    role: if striped { VolumeRole::Primary } else { VolumeRole::Mirror },
+                    is_online: striped,
                 },
             ],
         )
         .unwrap();
 
-        let complete = recover_index_from_volumes(&db, &dir).unwrap();
-        assert!(complete);
+        // Existing index rows must not make a same-size damaged chunk recoverable.
+        db.insert_chunk_if_missing("v-mirror", &chunk_hash, 0, chunk_data.len() as u64)
+            .unwrap();
+        std::fs::write(&chunk_path, vec![0; chunk_data.len()]).unwrap();
+        assert!(!recover_index_from_volumes(&db, &store, true).unwrap());
+        assert!(db.get_snapshot("snap-mirror-1").unwrap().is_none());
 
+        std::fs::write(&chunk_path, chunk_data).unwrap();
+        assert_eq!(
+            recover_index_from_volumes(&db, &store, true).unwrap(),
+            striped
+        );
+        let snapshot = db.get_snapshot("snap-mirror-1").unwrap().unwrap();
+        let chunk = db.get_chunk("v-mirror", &chunk_hash).unwrap().unwrap();
+        assert_eq!(snapshot.retention_tier, RetentionTier::Weekly);
+        assert_eq!(chunk.ref_count, 1);
+        assert_eq!(chunk.raw_size, chunk_data.len() as u64);
+        assert_eq!(db.get_chunk_compression("v-mirror", &chunk_hash), "raw");
+        assert_eq!(
+            recover_index_from_volumes(&db, &store, true).unwrap(),
+            striped
+        );
+        assert_eq!(db.get_chunk("v-mirror", &chunk_hash).unwrap().unwrap().ref_count, 1);
+        db.set_setting(INDEX_REBUILT_SETTING, "1").unwrap();
+        assert!(!recover_index_for_startup(&db, &store).unwrap());
+        assert_eq!(
+            db.get_setting(INDEX_REBUILT_SETTING).unwrap().as_deref(),
+            Some("1")
+        );
+        if striped {
+            assert_eq!(
+                db.get_setting(INDEX_RECOVERY_SETTING).unwrap().as_deref(),
+                Some("1")
+            );
+            db.set_setting(INDEX_REBUILT_SETTING, "0").unwrap();
+            assert!(!recover_index_for_startup(&db, &store).unwrap());
+        }
+        drop(store);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

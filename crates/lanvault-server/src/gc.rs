@@ -112,6 +112,7 @@ impl GarbageCollector {
         now_unix_secs: i64,
         policy: GfsPolicy,
     ) -> Result<GcReport> {
+        let _expiration_guard = self.vault_store.lock_expiration()?;
         let snapshots = self.db.list_snapshots(Some(vault_id))?;
         let evaluated_snapshots = snapshots.len() as u64;
         let expired_ids = Self::select_expired_snapshots(&snapshots, now_unix_secs, policy);
@@ -158,7 +159,7 @@ impl GarbageCollector {
         }
 
         let (deleted_chunks, reclaimed_bytes) = self.vault_store.with_write_lock(|| {
-            // 5-minute grace period prevents GC from deleting in-flight chunks before `create_snapshot` commits.
+            // Keep recently staged chunks alive while the client prepares its commit.
             const ORPHAN_GRACE_SECS: i64 = 300;
             let cutoff = now_unix_secs.saturating_sub(ORPHAN_GRACE_SECS);
             let orphans = self.db.list_orphan_chunks_before(vault_id, cutoff)?;

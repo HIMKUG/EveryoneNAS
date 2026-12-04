@@ -59,6 +59,42 @@ pub fn peer_http_builder(pin: PeerFingerprint) -> Result<ClientBuilder, ClientEr
         .connect_timeout(Duration::from_secs(5)))
 }
 
+/// Sends a replayable request whose operation is idempotent on the server.
+pub(crate) async fn send_with_retry(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ClientError> {
+    const MAX_ATTEMPTS: u32 = 4;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let reply = request
+            .try_clone()
+            .ok_or_else(|| ClientError::InvalidInput("request body cannot be replayed".into()))?
+            .send()
+            .await;
+        let wait = match reply {
+            Ok(reply)
+                if matches!(reply.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                reply
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|seconds| Duration::from_secs(seconds.min(30)))
+            }
+            Err(error)
+                if !error.is_builder() && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                None
+            }
+            result => return result.map_err(ClientError::from),
+        };
+        tokio::time::sleep(wait.unwrap_or_else(|| Duration::from_millis(400 << attempt))).await;
+    }
+    unreachable!("the last attempt returns its result");
+}
+
 #[derive(Debug)]
 struct DeviceCertificateVerifier {
     pin: PeerFingerprint,
@@ -111,5 +147,50 @@ impl ServerCertVerifier for DeviceCertificateVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ED25519]
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn retries_overload_and_a_lost_response_with_the_same_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                let mut buffer = [0; 256];
+                loop {
+                    let count = connection.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    received.extend_from_slice(&buffer[..count]);
+                    if received.ends_with(b"transfer-test-data") {
+                        break;
+                    }
+                    assert!(received.len() < 2048);
+                }
+                match attempt {
+                    0 => connection.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ).await.unwrap(),
+                    1 => {}
+                    _ => connection.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ).await.unwrap(),
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_with_retry(client.post(format!("http://{address}/transfer")).body("transfer-test-data")),
+        ).await.unwrap().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.await.unwrap();
     }
 }

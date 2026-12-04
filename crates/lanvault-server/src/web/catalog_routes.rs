@@ -245,7 +245,10 @@ pub(super) async fn handle_commit_catalog(
         )));
     };
 
-    let _write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    let write_guard = ActiveChunkWriteGuard::new(Arc::clone(&state));
+    if let Err(resp) = require_accepting_tasks(&state) {
+        return resp;
+    }
     let db = Arc::clone(&state.db);
     let vault_store = Arc::clone(&state.vault_store);
     let group_id = binding.group_id.clone();
@@ -254,6 +257,8 @@ pub(super) async fn handle_commit_catalog(
 
     let join_res =
         tokio::task::spawn_blocking(move || -> lanvault_core::Result<CatalogCommitResponse> {
+            let _write_guard = write_guard;
+            let _retention_guard = vault_store.protect_chunk_references()?;
             // Verify all referenced chunks exist on disk BEFORE acquiring vault_store.with_write_lock
             // so disk reads never block concurrent chunk uploads.
             for hash in &unique_hashes {
@@ -429,10 +434,16 @@ pub(super) async fn handle_list_catalog_versions(
         .into_response()
 }
 
+#[derive(Deserialize)]
+pub(super) struct CatalogDownloadQuery {
+    start_chunk: Option<usize>,
+}
+
 pub(super) async fn handle_download_catalog_version(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<SessionInfo>,
     Path((binding_id, version_id)): Path<(String, String)>,
+    Query(query): Query<CatalogDownloadQuery>,
 ) -> Response {
     let binding = match state.db.get_rule_target_binding(&binding_id) {
         Ok(Some(b)) => b,
@@ -487,10 +498,15 @@ pub(super) async fn handle_download_catalog_version(
 
     match join_res {
         Ok(Ok((vault_id, filename, chunk_hashes, e2ee_enabled))) => {
+            let total = chunk_hashes.len();
+            let start = match download_chunk_position(query.start_chunk, total) {
+                Ok(start) => start,
+                Err(error) => return map_domain_error(error),
+            };
             let disposition = format!("attachment; filename=\"{filename}.lanvault-chunks\"");
             let stream_store = Arc::clone(&state.vault_store);
             let chunk_stream = futures_util::stream::try_unfold(
-                (chunk_hashes.into_iter(), stream_store, vault_id),
+                (chunk_hashes.into_iter().skip(start), stream_store, vault_id),
                 |(mut iter, store, vid)| async move {
                     let Some(hash) = iter.next() else {
                         return Ok::<_, std::io::Error>(None);
@@ -529,6 +545,7 @@ pub(super) async fn handle_download_catalog_version(
                     ));
                 }
             };
+            set_download_chunk_position(resp.headers_mut(), start, total);
             resp.headers_mut().insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),

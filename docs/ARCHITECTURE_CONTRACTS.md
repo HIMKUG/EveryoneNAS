@@ -116,9 +116,9 @@ Windows 与 Android 双端共享同一套 Rust FFI 核心（`lanvault-ffi`），
   - AGP 8.7 + Kotlin 2.0：`namespace = "com.lanvault.app"`（`AndroidManifest.xml` 移除已废弃 `package` 属性）、`compileSdk = 35`、`minSdk = 26`、`targetSdk = 35`、`buildFeatures { aidl = true; buildConfig = true }`、`abiFilters = ["arm64-v8a"]`。
   - R8 Full Mode：`android.enableR8.fullMode=true`、`isMinifyEnabled = true`、`isShrinkResources = true`，搭配 `proguard-rules.pro` 严格保留 `LanVaultApplication`、`com.lanvault.app.privilege.**`（含 `native*` JNI 方法、`ShizukuUserService`、`RootDaemonService`）、`IShizukuLanVaultService**`、`rikka.shizuku.**` 与 `com.topjohnwu.superuser.**`。
   - 一键构建：`scripts/build_android_release.ps1`（支持 `-BuildAab` 开关），通过 `cargo ndk -t arm64-v8a` 编译启用 `+neon,+aes,+sha2,+crc` 的 `liblanvault_ffi.so`，结合 `flutter build apk --release --target-platform android-arm64 --split-per-abi --obfuscate --split-debug-info=build/symbols/android`，最终归档至 `dist/android-release/`。
-- **Windows Release（MSVC AVX2 + LTCG 全程序优化）**：
-  - CMake（`flutter_app/windows/CMakeLists.txt`）：Release 编译器启用 `/O2 /Ob2 /Oi /Ot /GL /arch:AVX2 /MP16`，链接器启用 `/LTCG /OPT:REF /OPT:ICF`，并自动定位拷贝 `lanvault_ffi.dll`（优先 `target/x86_64-pc-windows-msvc/release/lanvault_ffi.dll`，次选 `target/release/lanvault_ffi.dll`）至产物目录。
-  - 一键构建：`scripts/build_windows_release.ps1`（支持 `-SkipWinSvc` 开关），以 `cargo build --release -p lanvault-ffi -p lanvault-win-svc --target x86_64-pc-windows-msvc -j 16` 编译原生组件，再执行 `flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows`，最终将主程序、`lanvault_ffi.dll` 与可选 `lanvault-win-svc.exe` 统一归档至 `dist/windows-release/`。
+- **Windows Release（通用 x64 + MSVC 链接优化）**：
+  - Rust 使用通用 x64 基线，Flutter CMake 默认关闭 AVX2。
+  - `scripts/build_windows_release.ps1` 使用 Cargo 锁定依赖编译原生组件，并构建混淆的 Flutter Release。默认在 `dist` 下输出运行目录、ZIP 和 SHA-256 校验文件，支持 `-OutputDirectory` 与 `-SkipWinSvc`。
 
 
 ---

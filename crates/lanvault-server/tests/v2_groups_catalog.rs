@@ -919,6 +919,19 @@ async fn diff_backup_five_states_version_download_and_idempotent_retry() {
     assert_eq!(framed_len, v1_bytes.len());
     assert_eq!(&dl_body[4..], v1_bytes);
 
+    let (resume_status, resume_headers, resume_body) = http_raw(
+        srv.addr,
+        "GET",
+        &format!("/api/bindings/{binding_id}/versions/{v1_version_id}/download?start_chunk=1"),
+        &srv.admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(resume_status, 200);
+    assert!(resume_headers.to_ascii_lowercase().contains("x-lanvault-start-chunk: 1"));
+    assert!(resume_headers.to_ascii_lowercase().contains("x-lanvault-total-chunks: 1"));
+    assert!(resume_body.is_empty());
+
     // State 4: Source-deleted
     let (status, r4) = http_json(
         srv.addr,
