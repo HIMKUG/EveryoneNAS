@@ -594,7 +594,8 @@ class _SettingsScreenState extends State<SettingsScreen>
           subtitle: '会立即停止本机存储服务，并清除已留档的密码；再次启动需要重新设置。',
           maxWidth: 420,
           actions: <Widget>[
-            NeuButton(label: '取消', onPressed: () => Navigator.of(ctx).pop(false)),
+            NeuButton(
+                label: '取消', onPressed: () => Navigator.of(ctx).pop(false)),
             NeuButton(
               label: '关闭并停服',
               tone: NeuButtonTone.danger,
@@ -1029,83 +1030,72 @@ class _SettingsScreenState extends State<SettingsScreen>
       );
     }
 
-    // 桌面端：左侧 5 项清爽分类 + 右侧最大宽度 720px 分组卡
-    return Padding(
-      padding: const EdgeInsets.all(NeuSpace.lg),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          SizedBox(
-            width: 196,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Text(
-                  '设置',
-                  style: Theme.of(context)
-                      .textTheme
-                      .headlineSmall
-                      ?.copyWith(fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: neu.surface,
-                    borderRadius: const BorderRadius.all(Radius.circular(16)),
-                    border: Border.all(color: neu.hairlineBorder),
-                    boxShadow: neu.extrudedShadows,
-                  ),
-                  child: Column(
-                    children: <Widget>[
-                      for (final entry
-                          in const <(_SettingsSection, String, IconData)>[
-                        (_SettingsSection.general, '常规与节点', Icons.tune_rounded),
-                        (
-                          _SettingsSection.appearance,
-                          '外观与动效',
-                          Icons.palette_outlined
-                        ),
-                        (
-                          _SettingsSection.backup,
-                          '备份与容灾',
-                          Icons.cloud_sync_outlined
-                        ),
-                        (
-                          _SettingsSection.webSecurity,
-                          'Web 访问与安全',
-                          Icons.shield_outlined
-                        ),
-                        (
-                          _SettingsSection.serviceDiag,
-                          '服务与诊断',
-                          Icons.dns_outlined
-                        ),
-                        (
-                          _SettingsSection.about,
-                          '关于',
-                          Icons.info_outline_rounded
-                        ),
-                      ]) ...<Widget>[
-                        NavRailItem(
-                          label: entry.$2,
-                          icon: entry.$3,
-                          selectedIcon: entry.$3,
-                          selected: _desktopSection == entry.$1,
-                          onTap: () =>
-                              setState(() => _desktopSection = entry.$1),
-                        ),
-                        if (entry.$1 != _SettingsSection.about)
-                          const SizedBox(height: 4),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
+    // 桌面端：左侧分类栏与右侧详情面板共用同一条顶线。
+    final desktopBody = Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        SizedBox(
+          width: 204,
+          child: Container(
+            key: const ValueKey<String>('settings-rail'),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: neu.surface,
+              borderRadius: const BorderRadius.all(Radius.circular(16)),
+              border: Border.all(color: neu.hairlineBorder),
+              boxShadow: neu.extrudedShadows,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  for (final entry
+                      in const <(_SettingsSection, String, IconData)>[
+                    (_SettingsSection.general, '常规与节点', Icons.tune_rounded),
+                    (
+                      _SettingsSection.appearance,
+                      '外观与动效',
+                      Icons.palette_outlined
+                    ),
+                    (
+                      _SettingsSection.backup,
+                      '备份与容灾',
+                      Icons.cloud_sync_outlined
+                    ),
+                    (
+                      _SettingsSection.webSecurity,
+                      'Web 访问与安全',
+                      Icons.shield_outlined
+                    ),
+                    (_SettingsSection.serviceDiag, '服务与诊断', Icons.dns_outlined),
+                    (_SettingsSection.about, '关于', Icons.info_outline_rounded),
+                  ]) ...<Widget>[
+                    NavRailItem(
+                      label: entry.$2,
+                      icon: entry.$3,
+                      selectedIcon: entry.$3,
+                      selected: _desktopSection == entry.$1,
+                      onTap: () => setState(() => _desktopSection = entry.$1),
+                    ),
+                    if (entry.$1 != _SettingsSection.about)
+                      const SizedBox(height: 4),
+                  ],
+                ],
+              ),
             ),
           ),
-          const SizedBox(width: NeuSpace.lg),
-          Expanded(
+        ),
+        const SizedBox(width: NeuSpace.md),
+        Expanded(
+          child: Container(
+            key: const ValueKey<String>('settings-detail-panel'),
+            padding: const EdgeInsets.fromLTRB(20, 12, 18, 20),
+            decoration: BoxDecoration(
+              color: neu.surface,
+              borderRadius: const BorderRadius.all(Radius.circular(18)),
+              border: Border.all(color: neu.hairlineBorder),
+              boxShadow: neu.extrudedShadows,
+            ),
             child: SingleChildScrollView(
               child: Align(
                 alignment: Alignment.topLeft,
@@ -1122,6 +1112,24 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
             ),
           ),
+        ),
+      ],
+    );
+
+    return Padding(
+      padding: const EdgeInsets.all(NeuSpace.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            '设置',
+            style: Theme.of(context)
+                .textTheme
+                .headlineSmall
+                ?.copyWith(fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: NeuSpace.md),
+          Expanded(child: desktopBody),
         ],
       ),
     );
@@ -1169,9 +1177,9 @@ class _SettingsScreenState extends State<SettingsScreen>
       child: Text(
         title,
         style: Theme.of(context).textTheme.labelLarge?.copyWith(
-              color: neu.accent,
+              color: neu.isDark ? neu.textPrimary : neu.accent,
               fontWeight: FontWeight.w700,
-              fontSize: 13,
+              fontSize: 13.5,
             ),
       ),
     );
@@ -1262,44 +1270,46 @@ class _SettingsScreenState extends State<SettingsScreen>
 
     return _SettingsGroupCard(
       children: <Widget>[
-        _SettingsSwitchRow(
-          title: '仅 Wi-Fi 下执行同步',
-          subtitle: '避免消耗移动蜂窝流量',
-          value: _policy.wifiOnly,
-          onChanged: (v) => unawaited(
-            _savePolicyImmediate(
-              PowerNetworkPolicyModel(
-                wifiOnly: v,
-                allowedSsids: _policy.allowedSsids,
-                requireCharging: _policy.requireCharging,
-                maxKbps: _policy.maxKbps,
+        if (Platform.isAndroid) ...<Widget>[
+          _SettingsSwitchRow(
+            title: '仅 Wi-Fi 下执行同步',
+            subtitle: '避免消耗移动蜂窝流量',
+            value: _policy.wifiOnly,
+            onChanged: (v) => unawaited(
+              _savePolicyImmediate(
+                PowerNetworkPolicyModel(
+                  wifiOnly: v,
+                  allowedSsids: _policy.allowedSsids,
+                  requireCharging: _policy.requireCharging,
+                  maxKbps: _policy.maxKbps,
+                ),
               ),
             ),
           ),
-        ),
-        _SettingsSwitchRow(
-          title: '仅充电时全速上传',
-          subtitle: '未充电时降低后台耗电',
-          value: _policy.requireCharging,
-          onChanged: (v) => unawaited(
-            _savePolicyImmediate(
-              PowerNetworkPolicyModel(
-                wifiOnly: _policy.wifiOnly,
-                allowedSsids: _policy.allowedSsids,
-                requireCharging: v,
-                maxKbps: _policy.maxKbps,
+          _SettingsSwitchRow(
+            title: '仅充电时全速上传',
+            subtitle: '未充电时降低后台耗电',
+            value: _policy.requireCharging,
+            onChanged: (v) => unawaited(
+              _savePolicyImmediate(
+                PowerNetworkPolicyModel(
+                  wifiOnly: _policy.wifiOnly,
+                  allowedSsids: _policy.allowedSsids,
+                  requireCharging: v,
+                  maxKbps: _policy.maxKbps,
+                ),
               ),
             ),
           ),
-        ),
-        _SettingsValueRow(
-          title: '允许同步的家庭 Wi-Fi',
-          value: _policy.allowedSsids.isEmpty
-              ? '不限制'
-              : '${_policy.allowedSsids.length} 个网络',
-          icon: Icons.chevron_right_rounded,
-          onTap: _openAllowedWifiDialog,
-        ),
+          _SettingsValueRow(
+            title: '允许同步的家庭 Wi-Fi',
+            value: _policy.allowedSsids.isEmpty
+                ? '不限制'
+                : '${_policy.allowedSsids.length} 个网络',
+            icon: Icons.chevron_right_rounded,
+            onTap: _openAllowedWifiDialog,
+          ),
+        ],
         _SettingsValueRow(
           title: '上传限速',
           value: speedText,

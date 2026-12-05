@@ -33,13 +33,13 @@ class ThemeRevealHost extends StatefulWidget {
 class ThemeRevealHostState extends State<ThemeRevealHost>
     with SingleTickerProviderStateMixin {
   final GlobalKey _boundaryKey = GlobalKey();
-  final OverlayPortalController _portal = OverlayPortalController();
   late final AnimationController _controller;
   Animation<double>? _radius;
   ui.Image? _oldImage;
   Offset _origin = Offset.zero;
   double _maxRadius = 0;
   bool _capturing = false;
+  bool _overlayVisible = false;
   int _switchToken = 0;
 
   @override
@@ -67,6 +67,7 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
         ?.findRenderObject() as RenderRepaintBoundary?;
     if (boundary is! RenderRepaintBoundary) {
       if (!mounted) return;
+      _cancelReveal();
       applyChange();
       return;
     }
@@ -143,7 +144,11 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
       _cancelReveal();
       rethrow;
     }
-    _portal.show();
+    if (!mounted) {
+      _cancelReveal();
+      return;
+    }
+    setState(() => _overlayVisible = true);
     _controller.forward(from: 0);
   }
 
@@ -169,9 +174,13 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
   void _cancelReveal() {
     _controller.stop();
     _radius = null;
-    if (_portal.isShowing) _portal.hide();
     _oldImage?.dispose();
     _oldImage = null;
+    if (_overlayVisible && mounted) {
+      setState(() => _overlayVisible = false);
+    } else {
+      _overlayVisible = false;
+    }
   }
 
   void skip() {
@@ -200,41 +209,45 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
 
   @override
   Widget build(BuildContext context) {
-    return RepaintBoundary(
-      key: widget.boundaryKey ?? _boundaryKey,
-      child: OverlayPortal(
-        controller: _portal,
-        overlayChildBuilder: (context) => _buildOverlay(context),
-        child: Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerDown: _handlePointer,
-          onPointerSignal: (event) {
-            if (event is PointerScrollEvent) _handleScroll(event);
-          },
-          child: widget.child,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildOverlay(BuildContext context) {
-    return Positioned.fill(
-      child: IgnorePointer(
-        child: RepaintBoundary(
-          child: AnimatedBuilder(
-            animation: _controller,
-            builder: (context, child) => CustomPaint(
-              painter: _ThemeRevealPainter(
-                image: _oldImage,
-                radius: _radius?.value ?? 0,
-                origin: _origin,
-                maxRadius: _maxRadius,
-              ),
-              size: Size.infinite,
-            ),
+    // A plain Stack is used instead of OverlayPortal: this host sits above
+    // MaterialApp, so there is no Overlay ancestor to attach to. The previous
+    // implementation silently never showed the snapshot, which left the
+    // MaterialApp theme lerp (and its grey midpoint frame) visible.
+    return Stack(
+      fit: StackFit.expand,
+      alignment: Alignment.topLeft,
+      children: <Widget>[
+        RepaintBoundary(
+          key: widget.boundaryKey ?? _boundaryKey,
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _handlePointer,
+            onPointerSignal: (event) {
+              if (event is PointerScrollEvent) _handleScroll(event);
+            },
+            child: widget.child,
           ),
         ),
-      ),
+        if (_overlayVisible)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _controller,
+                  builder: (context, child) => CustomPaint(
+                    painter: _ThemeRevealPainter(
+                      image: _oldImage,
+                      radius: _radius?.value ?? 0,
+                      origin: _origin,
+                      maxRadius: _maxRadius,
+                    ),
+                    size: Size.infinite,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

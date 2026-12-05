@@ -164,6 +164,10 @@ class _LanVaultAppState extends State<LanVaultApp> {
               debugShowCheckedModeBanner: false,
               theme: theme,
               themeMode: ThemeMode.light,
+              // Theme switches are painted atomically. Letting MaterialApp
+              // lerp light <-> dark produced a visible grey midpoint frame on
+              // Windows; ThemeRevealHost now supplies the whole transition.
+              themeAnimationDuration: Duration.zero,
               home: LanVaultShell(bridge: widget.bridge),
             ),
           ),
@@ -202,6 +206,7 @@ class _LanVaultAppState extends State<LanVaultApp> {
 /// - 历史版本与完整性校验收口进“备份”页内二级视角。
 enum _ShellTab {
   dashboard,
+  devices,
   backup,
   storage,
   transfer,
@@ -240,6 +245,12 @@ class _LanVaultShellState extends State<LanVaultShell> {
       selectedIcon: Icons.home_rounded,
     ),
     _NavItem(
+      tab: _ShellTab.devices,
+      label: '设备',
+      icon: Icons.devices_outlined,
+      selectedIcon: Icons.devices_rounded,
+    ),
+    _NavItem(
       tab: _ShellTab.backup,
       label: '备份',
       icon: Icons.cloud_sync_outlined,
@@ -271,57 +282,16 @@ class _LanVaultShellState extends State<LanVaultShell> {
 
   final GlobalKey _pagesStackKey = GlobalKey();
   final ValueNotifier<int> _backupSubTabNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _composerVisibleNotifier =
+      ValueNotifier<bool>(true);
   late List<Widget> _pages;
   _ShellTab _selectedTab = _ShellTab.dashboard;
+  _ShellTab _lastNonSettingsTab = _ShellTab.dashboard;
   String? _activePairDialogRequestId;
   final Set<String> _handledPairRequestIds = <String>{};
 
   void _openDeviceManager() {
-    Navigator.of(context).push(
-      NeuSlidePageRoute<void>(
-        builder: (routeCtx) => Scaffold(
-          backgroundColor: NeuTheme.of(context).canvas,
-          appBar: WindowChrome.isSupported
-              ? null
-              : AppBar(
-                  backgroundColor: NeuTheme.of(context).canvas,
-                  surfaceTintColor: Colors.transparent,
-                  elevation: 0,
-                  title: const Text('设备管理'),
-                  leading: IconButton(
-                    tooltip: '返回',
-                    icon: const Icon(Icons.arrow_back_rounded),
-                    onPressed: () => Navigator.of(routeCtx).pop(),
-                  ),
-                ),
-          body: WindowChrome.isSupported
-              ? Column(
-                  children: <Widget>[
-                    const WindowsTitleBar(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                      child: Row(
-                        children: <Widget>[
-                          NeuButton(
-                            label: '返回',
-                            icon: Icons.arrow_back_rounded,
-                            onPressed: () => Navigator.of(routeCtx).pop(),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            '设备管理',
-                            style: Theme.of(routeCtx).textTheme.titleLarge,
-                          ),
-                        ],
-                      ),
-                    ),
-                    Expanded(child: PairingScreen(bridge: widget.bridge)),
-                  ],
-                )
-              : PairingScreen(bridge: widget.bridge),
-        ),
-      ),
-    );
+    _selectTab(_ShellTab.devices);
   }
 
   List<Widget> _buildPages(LanVaultBridge bridge) {
@@ -330,26 +300,49 @@ class _LanVaultShellState extends State<LanVaultShell> {
         bridge: bridge,
         onOpenSnapshots: () {
           _backupSubTabNotifier.value = 1;
-          setState(() => _selectedTab = _ShellTab.backup);
+          _selectTab(_ShellTab.backup);
         },
-        onOpenVault: () => setState(() => _selectedTab = _ShellTab.storage),
+        onOpenVault: () => _selectTab(_ShellTab.storage),
         onOpenPairing: _openDeviceManager,
-        onOpenSettings: () => setState(() => _selectedTab = _ShellTab.settings),
+        onOpenSettings: _openSettings,
       ),
+      PairingScreen(bridge: bridge),
       BackupScreen(
         bridge: bridge,
         subTabNotifier: _backupSubTabNotifier,
       ),
       VaultScreen(
         bridge: bridge,
-        onOpenSettings: () => setState(() => _selectedTab = _ShellTab.settings),
+        onOpenSettings: _openSettings,
       ),
       ClipboardScreen(
         bridge: bridge,
         onOpenDeviceManager: _openDeviceManager,
+        composerVisible: _composerVisibleNotifier,
       ),
       SettingsScreen(bridge: bridge),
     ];
+  }
+
+  void _openSettings() {
+    _selectTab(_ShellTab.settings);
+  }
+
+  void _selectTab(_ShellTab tab) {
+    if (_selectedTab != _ShellTab.settings) {
+      _lastNonSettingsTab = _selectedTab;
+    }
+    if (_selectedTab == tab) return;
+    setState(() => _selectedTab = tab);
+    _composerVisibleNotifier.value = tab != _ShellTab.settings;
+  }
+
+  void _toggleMobileSettings() {
+    _selectTab(
+      _selectedTab == _ShellTab.settings
+          ? _lastNonSettingsTab
+          : _ShellTab.settings,
+    );
   }
 
   @override
@@ -378,6 +371,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
     widget.bridge.pendingPairRequestsNotifier
         .removeListener(_onPendingPairRequests);
     _backupSubTabNotifier.dispose();
+    _composerVisibleNotifier.dispose();
     super.dispose();
   }
 
@@ -605,10 +599,12 @@ class _LanVaultShellState extends State<LanVaultShell> {
                 destinations: _desktopDestinations,
                 selectedTab: _selectedTab,
                 showBrandHeader: !hasCustomChrome,
-                onSelected: (tab) => setState(() => _selectedTab = tab),
+                onSelected: _selectTab,
                 onOpenDeviceManager: _openDeviceManager,
               ),
-              Expanded(child: _buildAnimatedPageContent()),
+              Expanded(
+                child: _buildAnimatedPageContent(),
+              ),
             ],
           )
         : Column(
@@ -623,15 +619,11 @@ class _LanVaultShellState extends State<LanVaultShell> {
                         compact: true,
                         onOpenDeviceManager: _openDeviceManager,
                       ),
-                onToggleSettings: () {
-                  setState(() {
-                    _selectedTab = _selectedTab == _ShellTab.settings
-                        ? _ShellTab.dashboard
-                        : _ShellTab.settings;
-                  });
-                },
+                onToggleSettings: _toggleMobileSettings,
               ),
-              Expanded(child: _buildAnimatedPageContent()),
+              Expanded(
+                child: _buildAnimatedPageContent(),
+              ),
             ],
           );
 
@@ -657,7 +649,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
           : _MobileNavBar(
               destinations: _mobileDestinations,
               selectedTab: _selectedTab,
-              onSelected: (tab) => setState(() => _selectedTab = tab),
+              onSelected: _selectTab,
             ),
     );
   }
@@ -730,7 +722,7 @@ class _MobileTopBar extends StatelessWidget {
           const SizedBox(width: 8),
           Semantics(
             button: true,
-            label: inSettings ? '返回总览' : '打开设置',
+            label: inSettings ? '返回' : '打开设置',
             child: InkWell(
               onTap: onToggleSettings,
               borderRadius:
@@ -749,7 +741,9 @@ class _MobileTopBar extends StatelessWidget {
                   boxShadow: neu.controlShadows,
                 ),
                 child: Icon(
-                  inSettings ? Icons.close_rounded : Icons.settings_outlined,
+                  inSettings
+                      ? Icons.arrow_back_rounded
+                      : Icons.settings_outlined,
                   size: 20,
                   color: inSettings ? neu.accent : neu.textPrimary,
                 ),

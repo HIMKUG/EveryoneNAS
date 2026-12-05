@@ -40,7 +40,9 @@ class _BackupScreenState extends State<BackupScreen> {
   final Set<String> _togglingGroupRuleIds = <String>{};
   final Set<String> _previewingGroupRuleIds = <String>{};
 
-  SyncProgressEvent? _latestSync;
+  final ValueNotifier<SyncProgressEvent?> _latestSyncNotifier =
+      ValueNotifier<SyncProgressEvent?>(null);
+  DateTime _lastSyncNotifyAt = DateTime.fromMillisecondsSinceEpoch(0);
   StreamSubscription<SyncProgressEvent>? _syncSub;
 
   /// 后端在所选目录下自动创建的隔离根（`<所选目录>/everyonenasbackup`）。
@@ -48,6 +50,8 @@ class _BackupScreenState extends State<BackupScreen> {
   String? _fallbackRoot;
 
   bool _loading = true;
+  bool _hasLoadedOnce = false;
+  bool _loadFailed = false;
   bool _savingTargets = false;
   bool _storageExpanded = false;
   bool _syncPaused = false;
@@ -60,7 +64,6 @@ class _BackupScreenState extends State<BackupScreen> {
 
   @override
   void initState() {
-    super.initState();
     super.initState();
     if (widget.subTabNotifier != null) {
       _subTab = widget.subTabNotifier!.value;
@@ -78,6 +81,7 @@ class _BackupScreenState extends State<BackupScreen> {
   void dispose() {
     widget.subTabNotifier?.removeListener(_onExternalSubTab);
     _syncSub?.cancel();
+    _latestSyncNotifier.dispose();
     _scrollController.dispose();
     _primaryDirController.dispose();
     _fallbackDirController.dispose();
@@ -89,7 +93,14 @@ class _BackupScreenState extends State<BackupScreen> {
       _syncSub = widget.bridge.subscribeSyncProgress().listen(
         (event) {
           if (!mounted) return;
-          setState(() => _latestSync = event);
+          final now = DateTime.now();
+          final prev = _latestSyncNotifier.value;
+          final statusChanged = prev == null || prev.status != event.status;
+          if (statusChanged ||
+              now.difference(_lastSyncNotifyAt).inMilliseconds >= 150) {
+            _lastSyncNotifyAt = now;
+            _latestSyncNotifier.value = event;
+          }
         },
         onError: (Object err) {
           if (!mounted) return;
@@ -143,10 +154,15 @@ class _BackupScreenState extends State<BackupScreen> {
         _mirrorRoots = mirrorRoots;
         _pairedPeers = pairedPeers;
         _loading = false;
+        _hasLoadedOnce = true;
+        _loadFailed = false;
       });
     } catch (err) {
       if (!mounted) return;
-      setState(() => _loading = false);
+      setState(() {
+        _loading = false;
+        _loadFailed = !_hasLoadedOnce;
+      });
       NeuToast.error(
         context,
         '加载备份配置失败：${LanVaultBridge.formatUserError(err)}',
@@ -171,6 +187,7 @@ class _BackupScreenState extends State<BackupScreen> {
     final pathController = TextEditingController();
     final nameController = TextEditingController();
     var submitting = false;
+    var changed = false;
 
     final registered = await showNeuDialog<bool>(
       context: context,
@@ -183,11 +200,11 @@ class _BackupScreenState extends State<BackupScreen> {
               maxWidth: 480,
               actions: <Widget>[
                 NeuButton(
-                  label: '取消',
-                  semanticLabel: '取消登记镜像目录',
+                  label: changed ? '完成' : '取消',
+                  semanticLabel: changed ? '完成镜像目录管理' : '取消登记镜像目录',
                   onPressed: submitting
                       ? null
-                      : () => Navigator.of(dialogContext).pop(false),
+                      : () => Navigator.of(dialogContext).pop(changed),
                 ),
                 NeuButton(
                   label: '登记镜像目录',
@@ -303,24 +320,48 @@ class _BackupScreenState extends State<BackupScreen> {
                               label: '撤销',
                               tone: NeuButtonTone.danger,
                               semanticLabel: '撤销镜像目录 ${root.label}',
-                              onPressed: () async {
-                                try {
-                                  await widget.bridge
-                                      .revokeMirrorRoot(root.mirrorRootId);
-                                  if (!dialogContext.mounted) return;
-                                  NeuToast.info(
-                                    dialogContext,
-                                    '已撤销镜像目录「${root.label}」',
-                                  );
-                                  Navigator.of(dialogContext).pop(true);
-                                } catch (err) {
-                                  if (!dialogContext.mounted) return;
-                                  NeuToast.error(
-                                    dialogContext,
-                                    '撤销失败：${LanVaultBridge.formatUserError(err)}',
-                                  );
-                                }
-                              },
+                              onPressed: submitting
+                                  ? null
+                                  : () async {
+                                      final confirmed =
+                                          await confirmDestructive(
+                                        dialogContext,
+                                        title: '撤销镜像目录「${root.label}」',
+                                        body:
+                                            '撤销后该目录将不再允许作为镜像同步写入目标，已有本地文件不会被删除。',
+                                        confirmLabel: '确认撤销',
+                                      );
+                                      if (!confirmed ||
+                                          !dialogContext.mounted) {
+                                        return;
+                                      }
+                                      setDialogState(() => submitting = true);
+                                      try {
+                                        await widget.bridge
+                                            .revokeMirrorRoot(root.mirrorRootId);
+                                        if (!dialogContext.mounted) return;
+                                        changed = true;
+                                        setDialogState(() {
+                                          submitting = false;
+                                          _mirrorRoots = _mirrorRoots
+                                              .where((r) =>
+                                                  r.mirrorRootId !=
+                                                  root.mirrorRootId)
+                                              .toList(growable: false);
+                                        });
+                                        NeuToast.info(
+                                          dialogContext,
+                                          '已撤销镜像目录「${root.label}」',
+                                        );
+                                      } catch (err) {
+                                        if (!dialogContext.mounted) return;
+                                        setDialogState(() => submitting = false);
+                                        NeuToast.error(
+                                          dialogContext,
+                                          '撤销失败：${LanVaultBridge.formatUserError(err)}',
+                                        );
+                                      }
+                                    },
                             ),
                           ],
                         ),
@@ -806,7 +847,7 @@ class _BackupScreenState extends State<BackupScreen> {
           child: SlideSwitchViewport(
             index: _subTab,
             axis: Axis.horizontal,
-            keepAlive: false,
+            keepAlive: true,
             children: <Widget>[
               _buildTasksTab(context, isWide),
               SnapshotsScreen(bridge: widget.bridge),
@@ -819,8 +860,6 @@ class _BackupScreenState extends State<BackupScreen> {
 
   Widget _buildTasksTab(BuildContext context, bool isWide) {
     final textTheme = Theme.of(context).textTheme;
-    final sync = _latestSync;
-    final dedupPct = ((sync?.dedupRatio ?? 0.0) * 100).round();
 
     final list = ListView(
       controller: _scrollController,
@@ -831,20 +870,13 @@ class _BackupScreenState extends State<BackupScreen> {
         isWide ? NeuSpace.lg : 104,
       ),
       children: <Widget>[
-        if (isWide)
+        if (isWide) ...<Widget>[
           Row(
             children: <Widget>[
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text('备份', style: textTheme.headlineSmall),
-                    const SizedBox(height: 4),
-                    Text(
-                      '管理设备组同步规则、镜像目录与传统备份任务',
-                      style: textTheme.bodySmall,
-                    ),
-                  ],
+                child: Text(
+                  '管理设备组同步规则、镜像目录与传统备份任务',
+                  style: textTheme.bodySmall,
                 ),
               ),
               const SizedBox(width: NeuSpace.sm),
@@ -856,49 +888,63 @@ class _BackupScreenState extends State<BackupScreen> {
               ),
             ],
           ),
-        const SizedBox(height: 18),
-        if (isWide)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Expanded(flex: 12, child: _buildBackupStatusCard(context, sync)),
-              const SizedBox(width: NeuSpace.md),
-              Expanded(
-                flex: 8,
-                child: Column(
-                  children: <Widget>[
-                    _buildFeatureMiniCard(
-                      context,
-                      icon: Icons.grid_view_rounded,
-                      title: '增量备份 (FastCDC)',
-                      subtitle: sync != null && sync.totalChunks > 0
-                          ? '实时去重率 $dedupPct% · 跳过 ${sync.chunksDeduplicated} 块'
-                          : '动态分块去重 · 等待首次扫描统计',
+          const SizedBox(height: 14),
+        ] else
+          const SizedBox(height: 8),
+        ValueListenableBuilder<SyncProgressEvent?>(
+          valueListenable: _latestSyncNotifier,
+          builder: (context, sync, _) {
+            final dedupPct = ((sync?.dedupRatio ?? 0.0) * 100).round();
+            if (isWide) {
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(
+                    flex: 12,
+                    child: _buildBackupStatusCard(context, sync),
+                  ),
+                  const SizedBox(width: NeuSpace.md),
+                  Expanded(
+                    flex: 8,
+                    child: Column(
+                      children: <Widget>[
+                        _buildFeatureMiniCard(
+                          context,
+                          icon: Icons.grid_view_rounded,
+                          title: '增量备份 (FastCDC)',
+                          subtitle: sync != null && sync.totalChunks > 0
+                              ? '实时去重率 $dedupPct% · 跳过 ${sync.chunksDeduplicated} 块'
+                              : '动态分块去重 · 等待首次扫描统计',
+                        ),
+                        const SizedBox(height: 12),
+                        _buildFeatureMiniCard(
+                          context,
+                          icon: Icons.event_repeat_rounded,
+                          title: '备份策略 (GFS 7/4/12)',
+                          subtitle: '自动保留 7 日 / 4 周 / 12 月历史快照',
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 12),
-                    _buildFeatureMiniCard(
-                      context,
-                      icon: Icons.event_repeat_rounded,
-                      title: '备份策略 (GFS 7/4/12)',
-                      subtitle: '自动保留 7 日 / 4 周 / 12 月历史快照',
-                    ),
-                  ],
+                  ),
+                ],
+              );
+            }
+            return Column(
+              children: <Widget>[
+                _buildBackupStatusCard(context, sync),
+                const SizedBox(height: 12),
+                _buildFeatureMiniCard(
+                  context,
+                  icon: Icons.grid_view_rounded,
+                  title: '增量备份 (FastCDC)',
+                  subtitle: sync != null && sync.totalChunks > 0
+                      ? '实时去重率 $dedupPct% · 跳过 ${sync.chunksDeduplicated} 块'
+                      : '动态分块去重 · 等待首次扫描统计',
                 ),
-              ),
-            ],
-          )
-        else ...<Widget>[
-          _buildBackupStatusCard(context, sync),
-          const SizedBox(height: 12),
-          _buildFeatureMiniCard(
-            context,
-            icon: Icons.grid_view_rounded,
-            title: '增量备份 (FastCDC)',
-            subtitle: sync != null && sync.totalChunks > 0
-                ? '实时去重率 $dedupPct% · 跳过 ${sync.chunksDeduplicated} 块'
-                : '动态分块去重 · GFS 保留 7/4/12',
-          ),
-        ],
+              ],
+            );
+          },
+        ),
         const SizedBox(height: NeuSpace.md),
         _buildTaskListCard(context, isWide),
         const SizedBox(height: NeuSpace.md),
@@ -1003,10 +1049,21 @@ class _BackupScreenState extends State<BackupScreen> {
               ),
             ),
             const SizedBox(height: 14),
-            if (_loading && _groupRules.isEmpty)
+            if (_loading && !_hasLoadedOnce && _groupRules.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 child: Text('正在加载设备组规则…', style: textTheme.bodySmall),
+              )
+            else if (_loadFailed && _groupRules.isEmpty)
+              NeuEmptyState(
+                icon: Icons.cloud_off_rounded,
+                title: '设备组规则加载失败',
+                subtitle: '请检查本地服务状态后重试。',
+                action: NeuButton(
+                  label: '重新加载',
+                  icon: Icons.refresh_rounded,
+                  onPressed: _loadData,
+                ),
               )
             else if (_groupRules.isEmpty)
               const NeuEmptyState(
@@ -1349,15 +1406,27 @@ class _BackupScreenState extends State<BackupScreen> {
               NeuButton(
                 label: '刷新',
                 icon: Icons.refresh_rounded,
+                loading: _loading && _hasLoadedOnce,
                 onPressed: _loadData,
               ),
             ],
           ),
           const SizedBox(height: 14),
-          if (_loading)
+          if (_loading && !_hasLoadedOnce)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
               child: Text('正在加载备份任务…', style: textTheme.bodySmall),
+            )
+          else if (_loadFailed && _folders.isEmpty)
+            NeuEmptyState(
+              icon: Icons.cloud_off_rounded,
+              title: '备份任务加载失败',
+              subtitle: '请检查本地服务状态后重试。',
+              action: NeuButton(
+                label: '重新加载',
+                icon: Icons.refresh_rounded,
+                onPressed: _loadData,
+              ),
             )
           else if (_folders.isEmpty)
             const NeuEmptyState(

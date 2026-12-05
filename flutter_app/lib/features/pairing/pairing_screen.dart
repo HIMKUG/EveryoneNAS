@@ -6,7 +6,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../bridge/lanvault_bridge.dart';
 import '../../theme/neu_theme.dart';
 import '../../theme/neu_toast.dart';
-import '../../theme/motion_slide.dart';
 
 enum _DeviceTab { paired, discovered }
 
@@ -654,13 +653,13 @@ class _PairingScreenState extends State<PairingScreen> with WidgetsBindingObserv
                 ],
               ],
               const SizedBox(height: NeuSpace.md),
-              SlideSwitchViewport(
-                index: _activeTab.index,
-                axis: Axis.horizontal,
-                children: <Widget>[
-                  _buildPairedListCard(context, pairedPeers),
-                  _buildDiscoveredListCard(context, discoveredList),
-                ],
+              NeuMotionSwitcher(
+                child: KeyedSubtree(
+                  key: ValueKey<_DeviceTab>(_activeTab),
+                  child: _activeTab == _DeviceTab.paired
+                      ? _buildPairedListCard(context, pairedPeers)
+                      : _buildDiscoveredListCard(context, discoveredList),
+                ),
               ),
               const SizedBox(height: NeuSpace.lg),
               _buildDeviceGroupsSection(context, pairedPeers, isWide),

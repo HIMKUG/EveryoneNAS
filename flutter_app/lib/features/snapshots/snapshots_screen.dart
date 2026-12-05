@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/lanvault_bridge.dart';
@@ -52,14 +55,20 @@ class SnapshotsScreen extends StatefulWidget {
   State<SnapshotsScreen> createState() => _SnapshotsScreenState();
 }
 
-class _SnapshotsScreenState extends State<SnapshotsScreen> {
+class _SnapshotsScreenState extends State<SnapshotsScreen>
+    with AutomaticKeepAliveClientMixin {
   static const String _allVaultsSentinel = '__all_vaults__';
   static const int _catalogPageSize = 50;
+  static final List<_RestoreRecord> _sessionRestoreHistory = <_RestoreRecord>[];
+  static BitRotScrubResultModel? _sessionLastScrubResult;
 
   _SnapshotTab _activeTab = _SnapshotTab.timeline;
   List<VaultSummaryModel> _vaults = const <VaultSummaryModel>[];
   List<SnapshotSummaryModel> _snapshots = const <SnapshotSummaryModel>[];
-  final List<_RestoreRecord> _restoreHistory = <_RestoreRecord>[];
+  List<_RestoreRecord> get _restoreHistory => _sessionRestoreHistory;
+
+  @override
+  bool get wantKeepAlive => true;
 
   // v2 Catalog Archive state
   List<_BindingOptionItem> _bindingOptions = const <_BindingOptionItem>[];
@@ -73,12 +82,27 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
   String _selectedVaultId = _allVaultsSentinel;
   String _loadedVaultId = _allVaultsSentinel;
   String? _selectedSnapshotId;
-  BitRotScrubResultModel? _lastScrubResult;
+  BitRotScrubResultModel? _lastScrubResult = _sessionLastScrubResult;
 
   bool _loading = true;
+  bool _loadFailed = false;
   bool _scrubbing = false;
   bool _restoring = false;
   int _dataRequest = 0;
+
+  String _vaultName(String vaultId) {
+    for (final v in _vaults) {
+      if (v.vaultId == vaultId) return v.name;
+    }
+    return vaultId;
+  }
+
+  String _deviceName(String deviceId) {
+    for (final p in widget.bridge.pairedPeersNotifier.value) {
+      if (p.deviceId == deviceId) return p.deviceName;
+    }
+    return deviceId;
+  }
 
   @override
   void initState() {
@@ -134,6 +158,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
           _selectedSnapshotId = null;
         }
         _loading = false;
+        _loadFailed = false;
       });
 
       if (nextBindingId != null) {
@@ -148,9 +173,11 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
       if (!mounted || request != _dataRequest) return;
       setState(() {
         _loading = false;
+        _loadFailed = _snapshots.isEmpty;
         if (_selectedVaultId != _loadedVaultId) {
           _snapshots = const <SnapshotSummaryModel>[];
           _selectedSnapshotId = null;
+          _loadFailed = true;
         }
       });
       NeuToast.error(
@@ -248,6 +275,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
       if (!mounted) return;
       setState(() {
         _lastScrubResult = result;
+        _sessionLastScrubResult = result;
         _scrubbing = false;
       });
       if (result.corruptedChunks == 0) {
@@ -296,9 +324,8 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              NeuKeyValueRow(label: '快照编号', value: snapshot.snapshotId),
-              NeuKeyValueRow(label: '所属存储池', value: snapshot.vaultId),
-              NeuKeyValueRow(label: '来源设备', value: snapshot.deviceId),
+              NeuKeyValueRow(label: '所属存储池', value: _vaultName(snapshot.vaultId)),
+              NeuKeyValueRow(label: '来源设备', value: _deviceName(snapshot.deviceId)),
               NeuKeyValueRow(label: '保留层级', value: snapshot.retentionLabel),
               NeuKeyValueRow(label: '文件数量', value: '${snapshot.fileCount} 个文件'),
               NeuKeyValueRow(
@@ -306,6 +333,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
                 value: SystemEnvHelper.formatBytes(snapshot.totalBytes),
               ),
               NeuKeyValueRow(label: '创建时间', value: snapshot.createdAt),
+              NeuKeyValueRow(label: '快照编号', value: snapshot.snapshotId),
             ],
           ),
         );
@@ -330,11 +358,54 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
       );
       if (!confirmed || !mounted) return;
       setState(() => _restoring = true);
-      NeuToast.info(context, '正在解密并校验恢复快照 ${snapshot.snapshotId}…');
-      final res = await widget.bridge.restoreSnapshot(
-        snapshotId: snapshot.snapshotId,
-        targetDir: targetDir,
+      var progressOpen = true;
+      unawaited(
+        showNeuDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogCtx) => PopScope(
+            canPop: false,
+            child: NeuDialog(
+              title: '正在恢复快照',
+              subtitle: '正在解密并校验数据块，请勿关闭窗口或中断操作…',
+              maxWidth: 400,
+              actions: const <Widget>[],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Row(
+                  children: <Widget>[
+                    const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2.5),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Text(
+                        '目标目录：$targetDir',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(dialogCtx).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ).whenComplete(() => progressOpen = false),
       );
+      final RestoreSnapshotResultModel res;
+      try {
+        res = await widget.bridge.restoreSnapshot(
+          snapshotId: snapshot.snapshotId,
+          targetDir: targetDir,
+        );
+      } finally {
+        if (progressOpen && mounted) {
+          Navigator.of(context, rootNavigator: true).pop();
+        }
+      }
       if (!mounted) return;
       setState(() {
         _restoring = false;
@@ -382,6 +453,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final textTheme = Theme.of(context).textTheme;
     final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
 
@@ -634,14 +706,17 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
                   : '执行一次组规则同步后，此处将展示可追溯版本的目录清单。',
             )
           else ...<Widget>[
-            for (var i = 0; i < _catalogEntries.length; i++) ...<Widget>[
-              Builder(
-                key: ValueKey<String>(
-                  'cat_${_catalogEntries[i].bindingId}_${_catalogEntries[i].pathKey}',
-                ),
-                builder: (context) {
+            SizedBox(
+              height: math.min(_catalogEntries.length * 76.0, 480.0),
+              child: ListView.separated(
+                itemCount: _catalogEntries.length,
+                separatorBuilder: (_, __) => const Divider(height: 1),
+                itemBuilder: (context, i) {
                   final entry = _catalogEntries[i];
                   return Padding(
+                    key: ValueKey<String>(
+                      'cat_${entry.bindingId}_${entry.pathKey}',
+                    ),
                     padding: const EdgeInsets.symmetric(vertical: 10),
                     child: Row(
                       children: <Widget>[
@@ -707,8 +782,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
                   );
                 },
               ),
-              if (i < _catalogEntries.length - 1) const Divider(height: 1),
-            ],
+            ),
             if (_hasMoreCatalog) ...<Widget>[
               const SizedBox(height: 14),
               Center(
@@ -736,6 +810,19 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
         padding: const EdgeInsets.all(24),
         child: Center(
           child: Text('正在加载历史快照…', style: textTheme.bodySmall),
+        ),
+      );
+    }
+
+    if (_loadFailed && _snapshots.isEmpty) {
+      return NeuEmptyState(
+        icon: Icons.cloud_off_rounded,
+        title: '快照列表加载失败',
+        subtitle: '请检查本地服务与存储池状态后重试。',
+        action: NeuButton(
+          label: '重新加载',
+          icon: Icons.refresh_rounded,
+          onPressed: _loadData,
         ),
       );
     }
@@ -788,10 +875,15 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
                 ],
               ),
               const SizedBox(height: 14),
-              for (var i = 0; i < _snapshots.length; i++) ...<Widget>[
-                Builder(
-                  key: ValueKey<String>(_snapshots[i].snapshotId),
-                  builder: (context) {
+              SizedBox(
+                height: math.min(
+                  _snapshots.length * (isWide ? 72.0 : 120.0),
+                  460.0,
+                ),
+                child: ListView.separated(
+                  itemCount: _snapshots.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (context, i) {
                     final snap = _snapshots[i];
                     final isSelected =
                         snap.snapshotId == selectedSnap.snapshotId;
@@ -802,7 +894,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
                           children: <Widget>[
                             Flexible(
                               child: Text(
-                                snap.snapshotId,
+                                '${_vaultName(snap.vaultId)} · ${snap.createdAt}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: textTheme.titleSmall,
@@ -817,92 +909,111 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
                           ],
                         ),
                         const SizedBox(height: 3),
-                        Text(
-                          '${snap.fileCount} 个文件 · ${SystemEnvHelper.formatBytes(snap.totalBytes)} · ${snap.createdAt}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: textTheme.bodySmall,
+                        Row(
+                          children: <Widget>[
+                            Text(
+                              snap.snapshotId,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.labelSmall?.copyWith(
+                                color: neu.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${snap.fileCount} 个文件 · ${SystemEnvHelper.formatBytes(snap.totalBytes)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     );
 
                     // 选中态此前只靠背景色，读屏与色觉障碍用户都无法判断当前行。
                     return Semantics(
+                      key: ValueKey<String>(snap.snapshotId),
                       button: true,
                       selected: isSelected,
                       label: '${snap.createdAt} ${snap.retentionLabel} 快照，'
                           '${isSelected ? '已选中' : '点按选中'}',
                       child: InkWell(
-                      onTap: () =>
-                          setState(() => _selectedSnapshotId = snap.snapshotId),
-                      borderRadius: const BorderRadius.all(Radius.circular(12)),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
+                        onTap: () => setState(
+                          () => _selectedSnapshotId = snap.snapshotId,
                         ),
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? neu.accentSoft
-                              : Colors.transparent,
-                          borderRadius:
-                              const BorderRadius.all(Radius.circular(12)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: <Widget>[
-                            Row(
-                              children: <Widget>[
-                                NeuIconBadge(
-                                  icon: Icons.folder_rounded,
-                                  color: neu.folderGold,
-                                  backgroundColor: neu.folderGoldSoft,
-                                  radius: 10,
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(child: infoMeta),
-                                if (isWide) ...<Widget>[
-                                  const SizedBox(width: 8),
-                                  NeuButton(
-                                    label: '浏览',
-                                    onPressed: () => _openSnapshotDetail(snap),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  NeuButton(
-                                    label: '恢复',
-                                    tone: NeuButtonTone.primary,
-                                    onPressed: () => _triggerRestore(snap),
-                                  ),
-                                ],
-                              ],
-                            ),
-                            if (!isWide) ...<Widget>[
-                              const SizedBox(height: 10),
+                        borderRadius:
+                            const BorderRadius.all(Radius.circular(12)),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? neu.accentSoft
+                                : Colors.transparent,
+                            borderRadius:
+                                const BorderRadius.all(Radius.circular(12)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
                               Row(
-                                mainAxisAlignment: MainAxisAlignment.end,
                                 children: <Widget>[
-                                  NeuButton(
-                                    label: '浏览详情',
-                                    onPressed: () => _openSnapshotDetail(snap),
+                                  NeuIconBadge(
+                                    icon: Icons.folder_rounded,
+                                    color: neu.folderGold,
+                                    backgroundColor: neu.folderGoldSoft,
+                                    radius: 10,
                                   ),
-                                  const SizedBox(width: 8),
-                                  NeuButton(
-                                    label: '恢复快照',
-                                    tone: NeuButtonTone.primary,
-                                    onPressed: () => _triggerRestore(snap),
-                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: infoMeta),
+                                  if (isWide) ...<Widget>[
+                                    const SizedBox(width: 8),
+                                    NeuButton(
+                                      label: '浏览',
+                                      onPressed: () =>
+                                          _openSnapshotDetail(snap),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    NeuButton(
+                                      label: '恢复',
+                                      tone: NeuButtonTone.primary,
+                                      onPressed: () => _triggerRestore(snap),
+                                    ),
+                                  ],
                                 ],
                               ),
+                              if (!isWide) ...<Widget>[
+                                const SizedBox(height: 10),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: <Widget>[
+                                    NeuButton(
+                                      label: '浏览详情',
+                                      onPressed: () =>
+                                          _openSnapshotDetail(snap),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    NeuButton(
+                                      label: '恢复快照',
+                                      tone: NeuButtonTone.primary,
+                                      onPressed: () => _triggerRestore(snap),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
-                      ),
                       ),
                     );
                   },
                 ),
-                if (i < _snapshots.length - 1) const Divider(height: 1),
-              ],
+              ),
             ],
           ),
         ),
@@ -1249,47 +1360,45 @@ class _SnapshotsScreenState extends State<SnapshotsScreen> {
 
     return NeuCard(
       padding: const EdgeInsets.all(18),
-      child: Column(
-        children: <Widget>[
-          for (var i = 0; i < _restoreHistory.length; i++) ...<Widget>[
-            Builder(
-              builder: (context) {
-                final rec = _restoreHistory[i];
-                final ts =
-                    '${rec.triggeredAt.hour.toString().padLeft(2, '0')}:${rec.triggeredAt.minute.toString().padLeft(2, '0')}:${rec.triggeredAt.second.toString().padLeft(2, '0')}';
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Row(
-                    children: <Widget>[
-                      Icon(
-                        Icons.restore_rounded,
-                        color: neu.accent,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(rec.snapshotId, style: textTheme.titleSmall),
-                            Text(
-                              '${rec.outputPath} · ${SystemEnvHelper.formatBytes(rec.totalBytes)}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(ts, style: textTheme.labelMedium),
-                    ],
+      child: SizedBox(
+        height: math.min(_restoreHistory.length * 64.0, 460.0),
+        child: ListView.separated(
+          itemCount: _restoreHistory.length,
+          separatorBuilder: (_, __) => const Divider(height: 1),
+          itemBuilder: (context, i) {
+            final rec = _restoreHistory[i];
+            final ts =
+                '${rec.triggeredAt.hour.toString().padLeft(2, '0')}:${rec.triggeredAt.minute.toString().padLeft(2, '0')}:${rec.triggeredAt.second.toString().padLeft(2, '0')}';
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.restore_rounded,
+                    color: neu.accent,
                   ),
-                );
-              },
-            ),
-            if (i < _restoreHistory.length - 1) const Divider(height: 1),
-          ],
-        ],
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(rec.snapshotId, style: textTheme.titleSmall),
+                        Text(
+                          '${rec.outputPath} · ${SystemEnvHelper.formatBytes(rec.totalBytes)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(ts, style: textTheme.labelMedium),
+                ],
+              ),
+            );
+          },
+        ),
       ),
     );
   }

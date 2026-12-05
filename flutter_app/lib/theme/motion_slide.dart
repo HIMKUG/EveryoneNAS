@@ -26,15 +26,16 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
     with SingleTickerProviderStateMixin {
   late int _index;
   late AnimationController _controller;
-  double _direction = 1;
   double _startOffset = 0;
   double _startOpacity = 0;
   final Map<int, Widget> _mountedChildren = <int, Widget>{};
+  final Set<int> _visitedPages = <int>{};
 
   @override
   void initState() {
     super.initState();
     _index = widget.index;
+    _visitedPages.add(_index);
     _controller = AnimationController(vsync: this);
     _controller.addStatusListener(_handleStatus);
   }
@@ -44,6 +45,9 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.children, widget.children)) {
       _mountedChildren.clear();
+      _visitedPages
+        ..clear()
+        ..add(_index);
     }
     if (_index == widget.index) return;
 
@@ -55,7 +59,7 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
         ? _startOpacity + (1 - _startOpacity) * progress
         : 0.0;
     _index = widget.index;
-    _direction = direction;
+    _visitedPages.add(_index);
     if (NeuMotion.isReduced(context)) {
       _controller.stop();
       _controller.value = 0;
@@ -89,7 +93,11 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
     if (!mounted) return;
     final nextChildren = <int, Widget>{};
     for (var pageIndex = 0; pageIndex < widget.children.length; pageIndex++) {
-      if (!widget.keepAlive && pageIndex != _index) continue;
+      if (widget.keepAlive
+          ? !_visitedPages.contains(pageIndex)
+          : pageIndex != _index) {
+        continue;
+      }
       final child = widget.children[pageIndex];
       nextChildren[pageIndex] = identical(_mountedChildren[pageIndex], child)
           ? _mountedChildren[pageIndex]!
@@ -133,6 +141,14 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
       _mountedChildren
         ..clear()
         ..[_index] = widget.children[_index];
+    } else {
+      // The current page must exist on the very first frame (and immediately
+      // after a reduced-motion switch) instead of waiting for the post-frame
+      // synchronize pass.
+      _mountedChildren.putIfAbsent(
+        _index,
+        () => widget.children[_index],
+      );
     }
     return ClipRect(
       child: Stack(
@@ -146,27 +162,37 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
   }
 
   Widget _buildMountedPage(MapEntry<int, Widget> entry) {
+    final isCurrent = entry.key == _index;
     final reduced = NeuMotion.isReduced(context);
     final progress = Curves.easeOutCubic.transform(_controller.value);
-    final opacity =
-        reduced ? 1.0 : _startOpacity + (1 - _startOpacity) * progress;
-    final offsetValue =
-        reduced ? 0.0 : _startOffset * (1 - progress) * _direction;
-    return Transform.translate(
-      offset: entry.key == _index
-          ? (widget.axis == Axis.horizontal
-              ? Offset(offsetValue, 0)
-              : Offset(0, offsetValue))
-          : Offset.zero,
-      child: Opacity(
-        opacity: entry.key == _index ? opacity.clamp(0.0, 1.0) : 1.0,
-        child: ExcludeSemantics(
-          excluding: entry.key != _index,
-          child: TickerMode(
-            enabled: entry.key == _index || _controller.isAnimating,
-            child: KeyedSubtree(
-              key: ValueKey<int>(entry.key),
-              child: entry.value,
+    final animating = _controller.isAnimating;
+    final opacity = reduced || !animating
+        ? 1.0
+        : _startOpacity + (1 - _startOpacity) * progress;
+    final offsetValue = reduced || !animating
+        ? 0.0
+        : _startOffset * (1 - progress);
+    // Keep previous pages alive for their state, but never paint them on top of
+    // the active page. Previously every mounted page stayed fully visible in
+    // the Stack, so switching storage/transfer/settings stacked all pages.
+    return Offstage(
+      offstage: !isCurrent,
+      child: Transform.translate(
+        offset: isCurrent
+            ? (widget.axis == Axis.horizontal
+                ? Offset(offsetValue, 0)
+                : Offset(0, offsetValue))
+            : Offset.zero,
+        child: Opacity(
+          opacity: isCurrent ? opacity.clamp(0.0, 1.0) : 1.0,
+          child: ExcludeSemantics(
+            excluding: !isCurrent,
+            child: TickerMode(
+              enabled: isCurrent,
+              child: KeyedSubtree(
+                key: ValueKey<int>(entry.key),
+                child: entry.value,
+              ),
             ),
           ),
         ),
@@ -245,7 +271,7 @@ class NeuSlidePageRoute<T> extends PageRoute<T> {
           child: Stack(
             fit: StackFit.expand,
             children: <Widget>[
-              const ColoredBox(color: Colors.black),
+              ColoredBox(color: theme.scaffoldBackgroundColor),
               SlideTransition(
                 position: Tween<Offset>(
                   begin: const Offset(1, 0),
@@ -274,33 +300,6 @@ class NeuSlidePageRoute<T> extends PageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    final reduced = NeuMotion.isReduced(context);
-    if (reduced) return child;
-    final speed = NeuMotion.resolveSpeed(context);
-    final enterMicros = NeuMotion.scaleDuration(
-      NeuMotion.pageEnterDuration,
-      speed,
-    ).inMicroseconds;
-    final exitMicros = NeuMotion.scaleDuration(
-      NeuMotion.pageExitDuration,
-      speed,
-    ).inMicroseconds;
-    // The old expression divided by 1e6 twice, collapsing the interval end to
-    // ~6e-7 and disabling the exit fade entirely. The interval is the exit
-    // share of the enter window, expressed at most at 1.0.
-    final exitShare = enterMicros == 0
-        ? 1.0
-        : (exitMicros / enterMicros).clamp(0.0, 1.0);
-    return FadeTransition(
-      opacity: CurvedAnimation(
-        parent: secondaryAnimation,
-        curve: Interval(
-          0,
-          exitShare,
-          curve: NeuMotion.resolveExitCurve(context),
-        ),
-      ),
-      child: child,
-    );
+    return child;
   }
 }

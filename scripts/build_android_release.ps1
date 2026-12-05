@@ -3,7 +3,7 @@
 .SYNOPSIS
     EveryoneNAS Android (arm64-v8a) 8C16T 极限性能发行版一键构建脚本。
 .DESCRIPTION
-    以 16 并发线程通过 cargo-ndk 编译 ARM64 NEON/AES/SHA2/CRC 优化且满足 Android 15 16KB 页对齐的 liblanvault_ffi.so，
+    以 16 并发线程通过 cargo-ndk 编译 ARM64 NEON/AES/SHA2 优化且满足 Android 15 16KB 页对齐的 liblanvault_ffi.so，
     随后执行 R8 Full Mode + Dart 混淆与符号剥离的 Flutter Android Release 构建，
     并将最终 APK（及可选 AAB）归档至 dist/android-release/。
 .PARAMETER BuildAab
@@ -22,16 +22,16 @@ $ErrorActionPreference = "Stop"
 
 $AppVersion = "0.2.2"
 
-# 1. 锁定 8 核 16 线程并发、ARM64 NEON/Crypto/CRC 指令集优化与 Android 15 16KB 页对齐链接标志
+# 1. 锁定 8 核 16 线程并发、ARM64 NEON/Crypto 指令集优化与 Android 15 16KB 页对齐链接标志
 $env:CARGO_BUILD_JOBS = "16"
 
-$Arm64FeatureFlag = "-C target-feature=+neon,+aes,+sha2,+crc"
+$Arm64FeatureFlag = "-C target-feature=+neon,+aes,+sha2"
 $Arm64PageSizeFlag = "-C link-arg=-Wl,-z,max-page-size=16384"
 if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS)) {
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "$Arm64FeatureFlag $Arm64PageSizeFlag"
 }
 else {
-    if ($env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS -notlike "*+crc*") {
+    if ($env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS -notlike "*+neon*") {
         $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "$($env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS) $Arm64FeatureFlag"
     }
     if ($env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS -notlike "*max-page-size=16384*") {

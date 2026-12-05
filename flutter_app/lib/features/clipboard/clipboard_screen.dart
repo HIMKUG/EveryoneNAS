@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -17,16 +18,19 @@ class ClipboardScreen extends StatefulWidget {
     super.key,
     required this.bridge,
     this.onOpenDeviceManager,
+    this.composerVisible,
   });
 
   final LanVaultBridge bridge;
   final VoidCallback? onOpenDeviceManager;
+  final ValueListenable<bool>? composerVisible;
 
   @override
   State<ClipboardScreen> createState() => _ClipboardScreenState();
 }
 
-class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingObserver {
+class _ClipboardScreenState extends State<ClipboardScreen>
+    with WidgetsBindingObserver {
   final TextEditingController _inputController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   List<TransferHistoryModel> _history = const <TransferHistoryModel>[];
@@ -36,6 +40,8 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
   int _nextPendingId = -1;
   bool _loading = true;
   bool _refreshing = false;
+  bool _hasInitialScrolled = false;
+  String _lastDataSignature = '';
 
   @override
   void initState() {
@@ -72,23 +78,60 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
     super.dispose();
   }
 
+  String _computeSignature(
+    List<TransferHistoryModel> history,
+    List<OutboxMessageViewModel> outgoing,
+  ) {
+    final hFirst = history.isEmpty ? '' : '${history.first.id}:${history.first.createdAtSecs}';
+    final hLast = history.isEmpty ? '' : '${history.last.id}:${history.last.createdAtSecs}';
+    final oSig = outgoing
+        .map((e) => '${e.clientMsgId}:${e.overallStatus}:${e.targets.length}')
+        .join(',');
+    return '${history.length}|$hFirst|$hLast|$oSig';
+  }
+
+  bool _isNearBottom() {
+    if (!_scrollController.hasClients) return true;
+    final pos = _scrollController.position;
+    return pos.maxScrollExtent - pos.pixels < 120;
+  }
+
   Future<void> _refreshHistory({required bool silent}) async {
     if (_refreshing) return;
     _refreshing = true;
     if (!silent && mounted) setState(() => _loading = true);
     try {
-      final list = await widget.bridge.listTransferHistory(limit: 100);
-      final outgoing = await widget.bridge.listOutboxMessages(limit: 100);
+      final results = await Future.wait<Object>(<Future<Object>>[
+        widget.bridge.listTransferHistory(limit: 100),
+        widget.bridge.listOutboxMessages(limit: 100),
+      ]);
       if (!mounted) return;
+      final list = results[0] as List<TransferHistoryModel>;
+      final outgoing = results[1] as List<OutboxMessageViewModel>;
+      final nextHistory = list.reversed.toList(growable: false);
+      final nextSig = _computeSignature(nextHistory, outgoing);
+      final changed = nextSig != _lastDataSignature;
+      if (!changed && !_loading) {
+        return;
+      }
+      final shouldScroll = !_hasInitialScrolled || _isNearBottom();
+      _lastDataSignature = nextSig;
       setState(() {
-        _history = list.reversed.toList(growable: false);
-        _outbox.addEntries(
-            outgoing.map((item) => MapEntry(item.clientMsgId, item)));
+        _history = nextHistory;
+        _outbox
+          ..clear()
+          ..addEntries(
+            outgoing.map((item) => MapEntry(item.clientMsgId, item)),
+          );
         _loading = false;
       });
+      if (shouldScroll) {
+        _hasInitialScrolled = true;
+        _scrollToBottom();
+      }
     } catch (err) {
       if (!mounted) return;
-      setState(() => _loading = false);
+      if (_loading) setState(() => _loading = false);
       if (!silent) {
         NeuToast.error(context, LanVaultBridge.formatUserError(err));
       }
@@ -363,74 +406,74 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
                       return Semantics(
                         button: true,
                         selected: selected,
-                        label: '${peer.deviceName}，${selected ? '当前目标' : '切换为目标设备'}',
+                        label:
+                            '${peer.deviceName}，${selected ? '当前目标' : '切换为目标设备'}',
                         child: InkWell(
-                        onTap: () => widget.bridge.selectPeer(peer.deviceId),
-                        borderRadius:
-                            const BorderRadius.all(Radius.circular(12)),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
-                          ),
-                          decoration: BoxDecoration(
-                            color: selected
-                                ? neu.accentSoft
-                                : Colors.transparent,
-                            borderRadius:
-                                const BorderRadius.all(Radius.circular(12)),
-                          ),
-                          child: Row(
-                            children: <Widget>[
-                              NeuIconBadge(
-                                icon: peer.osType
-                                        .toLowerCase()
-                                        .contains('android')
-                                    ? Icons.phone_android_rounded
-                                    : Icons.desktop_windows_rounded,
-                                color: selected
-                                    ? neu.accent
-                                    : neu.slateMuted,
-                                backgroundColor: neu.surface,
-                                size: 34,
-                                iconSize: 17,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: <Widget>[
-                                    Text(
-                                      peer.deviceName,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleSmall
-                                          ?.copyWith(
-                                            fontWeight: selected
-                                                ? FontWeight.w700
-                                                : FontWeight.w500,
-                                          ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      peer.online ? '在线' : '离线',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelSmall
-                                          ?.copyWith(
-                                            color: peer.online
-                                                ? neu.healthy
-                                                : neu.textSecondary,
-                                          ),
-                                    ),
-                                  ],
+                          onTap: () => widget.bridge.selectPeer(peer.deviceId),
+                          borderRadius:
+                              const BorderRadius.all(Radius.circular(12)),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: selected
+                                  ? neu.accentSoft
+                                  : Colors.transparent,
+                              borderRadius:
+                                  const BorderRadius.all(Radius.circular(12)),
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                NeuIconBadge(
+                                  icon: peer.osType
+                                          .toLowerCase()
+                                          .contains('android')
+                                      ? Icons.phone_android_rounded
+                                      : Icons.desktop_windows_rounded,
+                                  color: selected ? neu.accent : neu.slateMuted,
+                                  backgroundColor: neu.surface,
+                                  size: 34,
+                                  iconSize: 17,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        peer.deviceName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleSmall
+                                            ?.copyWith(
+                                              fontWeight: selected
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w500,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        peer.online ? '在线' : '离线',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall
+                                            ?.copyWith(
+                                              color: peer.online
+                                                  ? neu.healthy
+                                                  : neu.textSecondary,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
                         ),
                       );
                     },
@@ -450,9 +493,12 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
     final neu = NeuTheme.of(context);
     return Column(
       children: <Widget>[
-        if (isWide && activePeer != null)
+        if (activePeer != null)
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+            padding: EdgeInsets.symmetric(
+              horizontal: isWide ? 20 : 14,
+              vertical: isWide ? 14 : 10,
+            ),
             decoration: BoxDecoration(
               color: neu.surface,
               border: Border(
@@ -461,21 +507,37 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
             ),
             child: Row(
               children: <Widget>[
-                Text(
-                  activePeer.deviceName,
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+                Expanded(
+                  child: Row(
+                    children: <Widget>[
+                      Flexible(
+                        child: Text(
+                          activePeer.deviceName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
                       ),
+                      const SizedBox(width: 10),
+                      NeuStatusBadge(
+                        label: activePeer.online ? '在线' : '离线',
+                        tone: activePeer.online
+                            ? NeuStatusTone.healthy
+                            : NeuStatusTone.neutral,
+                        showDot: true,
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 10),
-                NeuStatusBadge(
-                  label: activePeer.online ? '在线' : '离线',
-                  tone: activePeer.online
-                      ? NeuStatusTone.healthy
-                      : NeuStatusTone.neutral,
-                  showDot: true,
-                ),
-                const Spacer(),
+                if (!isWide && widget.onOpenDeviceManager != null)
+                  IconButton(
+                    tooltip: '切换或管理设备',
+                    icon: const Icon(Icons.devices_rounded, size: 19),
+                    onPressed: widget.onOpenDeviceManager,
+                  ),
                 IconButton(
                   tooltip: '刷新记录',
                   icon: const Icon(Icons.refresh_rounded, size: 19),
@@ -531,12 +593,33 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
                       },
                     ),
         ),
-        _buildInputBar(context, enabled: activePeer != null),
+        if (activePeer != null)
+          if (widget.composerVisible == null)
+            _buildInputBar(
+              context,
+              enabled: true,
+              peerOffline: !activePeer.online,
+            )
+          else
+            ValueListenableBuilder<bool>(
+              valueListenable: widget.composerVisible!,
+              builder: (context, visible, _) => visible
+                  ? _buildInputBar(
+                      context,
+                      enabled: true,
+                      peerOffline: !activePeer.online,
+                    )
+                  : const SizedBox.shrink(),
+            ),
       ],
     );
   }
 
-  Widget _buildInputBar(BuildContext context, {required bool enabled}) {
+  Widget _buildInputBar(
+    BuildContext context, {
+    required bool enabled,
+    bool peerOffline = false,
+  }) {
     final neu = NeuTheme.of(context);
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
@@ -546,7 +629,21 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
           top: BorderSide(color: neu.hairlineBorder),
         ),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (peerOffline)
+            Padding(
+              padding: const EdgeInsets.only(left: 4, right: 4, bottom: 6),
+              child: Text(
+                '对端当前离线，消息将进入队列并在上线后自动发送',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: neu.warning,
+                    ),
+              ),
+            ),
+          Row(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: <Widget>[
           _RoundActionButton(
@@ -570,18 +667,34 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
                 borderRadius: const BorderRadius.all(Radius.circular(22)),
                 border: Border.all(color: neu.hairlineBorder),
               ),
-              child: TextField(
-                controller: _inputController,
-                enabled: enabled,
-                minLines: 1,
-                maxLines: 4,
-                textInputAction: TextInputAction.send,
-                onSubmitted: (_) => unawaited(_sendText()),
-                decoration: const InputDecoration(
-                  hintText: '输入文字或链接发送…',
-                  border: InputBorder.none,
-                  isDense: true,
-                  contentPadding: EdgeInsets.symmetric(vertical: 11),
+              child: Focus(
+                onKeyEvent: (_, event) {
+                  if (event is KeyDownEvent &&
+                      (event.logicalKey == LogicalKeyboardKey.enter ||
+                          event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+                      !HardwareKeyboard.instance.isShiftPressed &&
+                      !HardwareKeyboard.instance.isControlPressed &&
+                      !HardwareKeyboard.instance.isAltPressed) {
+                    if (enabled) {
+                      unawaited(_sendText());
+                    }
+                    return KeyEventResult.handled;
+                  }
+                  return KeyEventResult.ignored;
+                },
+                child: TextField(
+                  controller: _inputController,
+                  enabled: enabled,
+                  minLines: 1,
+                  maxLines: 4,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => unawaited(_sendText()),
+                  decoration: const InputDecoration(
+                    hintText: '输入文字或链接发送（Enter 发送，Shift+Enter 换行）…',
+                    border: InputBorder.none,
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(vertical: 11),
+                  ),
                 ),
               ),
             ),
@@ -592,6 +705,8 @@ class _ClipboardScreenState extends State<ClipboardScreen> with WidgetsBindingOb
             tooltip: '发送',
             primary: true,
             onPressed: enabled ? _sendText : null,
+          ),
+        ],
           ),
         ],
       ),
@@ -660,15 +775,38 @@ class _MessageBubbleRow extends StatelessWidget {
                 : _buildTextBubble(context, incoming),
           ),
           if (status != null)
-            Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 6,
-              children: [
-                Text(status!,
-                    semanticsLabel: error == null ? status : '$status：$error'),
-                if (onRetry != null)
-                  TextButton(onPressed: onRetry, child: const Text('重试')),
-              ],
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  Text(
+                    error != null && error!.isNotEmpty
+                        ? '$status · $error'
+                        : status!,
+                    semanticsLabel:
+                        error == null ? status : '$status：$error',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: status!.contains('失败')
+                              ? neu.danger
+                              : (status!.contains('未确认')
+                                  ? neu.warning
+                                  : neu.textSecondary),
+                          fontWeight: status!.contains('失败')
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                        ),
+                  ),
+                  if (onRetry != null)
+                    NeuButton(
+                      label: '重试',
+                      icon: Icons.refresh_rounded,
+                      onPressed: onRetry,
+                    ),
+                ],
+              ),
             ),
         ],
       ),
@@ -731,31 +869,48 @@ class _MessageBubbleRow extends StatelessWidget {
         ? item.content!
         : item.title;
 
-    return Semantics(
-      button: true,
-      onTapHint: '复制消息',
-      child: InkWell(
-        onTap: () {
-          Clipboard.setData(ClipboardData(text: text));
-          NeuToast.success(context, '已复制到剪贴板');
-        },
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
+      decoration: BoxDecoration(
+        color: incoming ? neu.surface : neu.accent,
         borderRadius: const BorderRadius.all(Radius.circular(18)),
-        child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        decoration: BoxDecoration(
-          color: incoming ? neu.surface : neu.accent,
-          borderRadius: const BorderRadius.all(Radius.circular(18)),
-          border: incoming ? Border.all(color: neu.hairlineBorder) : null,
-          boxShadow: neu.controlShadows,
-        ),
-          child: Text(
-            text,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: incoming ? neu.textPrimary : neu.onAccent,
-                  height: 1.4,
-                ),
+        border: incoming ? Border.all(color: neu.hairlineBorder) : null,
+        boxShadow: neu.controlShadows,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: <Widget>[
+          Flexible(
+            child: SelectableText(
+              text,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: incoming ? neu.textPrimary : neu.onAccent,
+                    height: 1.4,
+                  ),
+            ),
           ),
-        ),
+          const SizedBox(width: 6),
+          Tooltip(
+            message: '复制消息',
+            child: InkWell(
+              borderRadius: const BorderRadius.all(Radius.circular(8)),
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: text));
+                NeuToast.success(context, '已复制到剪贴板');
+              },
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  Icons.copy_rounded,
+                  size: 14,
+                  color: (incoming ? neu.textSecondary : neu.onAccent)
+                      .withValues(alpha: 0.78),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -797,8 +952,7 @@ class _RoundActionButton extends StatelessWidget {
                         ? neu.accent
                         : neu.accent.withValues(alpha: 0.35))
                     : neu.surface,
-                border:
-                    primary ? null : Border.all(color: neu.hairlineBorder),
+                border: primary ? null : Border.all(color: neu.hairlineBorder),
                 boxShadow: neu.controlShadows,
               ),
               child: Icon(

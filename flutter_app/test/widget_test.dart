@@ -13,6 +13,7 @@ import 'package:lanvault_app/bridge/lanvault_bridge.dart';
 import 'package:lanvault_app/bridge/system_env_helper.dart';
 import 'package:lanvault_app/bridge/window_chrome.dart';
 import 'package:lanvault_app/features/backup/backup_screen.dart';
+import 'package:lanvault_app/features/clipboard/clipboard_screen.dart';
 import 'package:lanvault_app/features/settings/settings_screen.dart';
 import 'package:lanvault_app/features/snapshots/snapshots_screen.dart';
 import 'package:lanvault_app/features/vault/vault_screen.dart';
@@ -1078,9 +1079,11 @@ void main() {
       for (final palette in <SkinPalette>[skin.light, skin.dark]) {
         final label = '${skin.name} ${palette == skin.dark ? 'dark' : 'light'}';
         expect(contrastRatio(palette.textPrimary, palette.canvas),
-            greaterThanOrEqualTo(4.5), reason: 'textPrimary $label');
+            greaterThanOrEqualTo(4.5),
+            reason: 'textPrimary $label');
         expect(contrastRatio(palette.textSecondary, palette.surface),
-            greaterThanOrEqualTo(4.5), reason: 'textSecondary $label');
+            greaterThanOrEqualTo(4.5),
+            reason: 'textSecondary $label');
       }
     }
   });
@@ -1159,6 +1162,205 @@ void main() {
     expect(viewport.index, 1);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('slide viewport never paints inactive pages', (tester) async {
+    var selectedIndex = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLanVaultTheme(),
+        home: StatefulBuilder(
+          builder: (context, setState) => Scaffold(
+            body: SlideSwitchViewport(
+              index: selectedIndex,
+              children: const <Widget>[
+                Text('page zero'),
+                Text('page one'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('page zero'), findsOneWidget);
+    final restingOpacity = tester.widget<Opacity>(
+      find
+          .descendant(
+            of: find.byType(SlideSwitchViewport),
+            matching: find.byType(Opacity),
+          )
+          .first,
+    );
+    expect(restingOpacity.opacity, 1.0);
+
+    final state = tester.state<State<StatefulBuilder>>(
+      find.byType(StatefulBuilder),
+    );
+    (state as dynamic).setState(() => selectedIndex = 1);
+    await tester.pumpAndSettle();
+
+    expect(find.text('page one'), findsOneWidget);
+    expect(find.text('page zero'), findsNothing);
+    final switchedOpacity = tester.widget<Opacity>(
+      find
+          .descendant(
+            of: find.byType(SlideSwitchViewport),
+            matching: find.byType(Opacity),
+          )
+          .first,
+    );
+    expect(switchedOpacity.opacity, 1.0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('settings opens as a regular page without overlay chrome',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(LanVaultApp(bridge: bridge));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsScreen), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('settings-rail')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('settings-detail-panel')),
+        findsOneWidget);
+    final contentRect = tester.getRect(find.byType(SlideSwitchViewport));
+    final settingsRect = tester.getRect(find.byType(SettingsScreen));
+    expect(settingsRect, contentRect);
+    expect(find.byTooltip('关闭设置'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('settings-modal-panel')),
+      findsNothing,
+    );
+
+    await tester.tap(find.text('存储').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsScreen), findsNothing);
+    expect(find.text('还没有存储池'), findsOneWidget);
+
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsScreen), findsOneWidget);
+  });
+
+  testWidgets('settings panels follow light/dark theme changes',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+      observeSystem: false,
+    );
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(() {
+      bridge.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      LanVaultApp(bridge: bridge, appearance: controller),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+
+    Color panelColor(String key) {
+      final container = tester.widget<Container>(
+        find.byKey(ValueKey<String>(key)),
+      );
+      return (container.decoration! as BoxDecoration).color!;
+    }
+
+    final lightSurface = controller.themeData.extension<NeuTheme>()!.surface;
+    expect(panelColor('settings-rail'), lightSurface);
+    expect(panelColor('settings-detail-panel'), lightSurface);
+
+    controller.setThemeMode(ThemeModePreference.dark);
+    await tester.pumpAndSettle();
+    final darkTheme = controller.themeData.extension<NeuTheme>()!;
+    expect(panelColor('settings-rail'), darkTheme.surface);
+    expect(panelColor('settings-detail-panel'), darkTheme.surface);
+    expect(panelColor('settings-rail'), isNot(lightSurface));
+
+    controller.setThemeMode(ThemeModePreference.light);
+    await tester.pumpAndSettle();
+    expect(panelColor('settings-rail'), lightSurface);
+    expect(panelColor('settings-detail-panel'), lightSurface);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('transfer composer is hidden without a selected peer',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLanVaultTheme(),
+        home: Scaffold(body: ClipboardScreen(bridge: bridge)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('先配对一台设备'), findsOneWidget);
+    expect(find.text('输入文字或链接发送…'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('repeated light/dark toggles complete without errors',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+      observeSystem: false,
+    );
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(() {
+      bridge.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      LanVaultApp(bridge: bridge, appearance: controller),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.byTooltip('切换到夜间模式'));
+      await tester.pumpAndSettle();
+      expect(controller.themeMode, ThemeModePreference.dark);
+      expect(
+        find.byKey(const ValueKey<String>('settings-detail-panel')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byTooltip('切换到日间模式'));
+      await tester.pumpAndSettle();
+      expect(controller.themeMode, ThemeModePreference.light);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
 }
 
 class _ThrowingPairRejectFfi extends _FakeLanVaultFfi {

@@ -29,8 +29,8 @@ abstract final class NeuMotion {
   static const Curve revealCurve = Cubic(0.22, 1.0, 0.36, 1.0);
 
   static const Duration pressDuration = Duration(milliseconds: 180);
-  static const Duration pageEnterDuration = Duration(milliseconds: 220);
-  static const Duration pageExitDuration = Duration(milliseconds: 140);
+  static const Duration pageEnterDuration = Duration(milliseconds: 132);
+  static const Duration pageExitDuration = Duration(milliseconds: 84);
   static const Duration modalDuration = Duration(milliseconds: 240);
   static const Duration revealDuration = Duration(milliseconds: 280);
   static const Duration sheetDuration = Duration(milliseconds: 420);
@@ -266,6 +266,35 @@ class NeuTheme extends ThemeExtension<NeuTheme> {
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
         colors: <Color>[accentPressed, accent],
+      );
+
+  /// Dark mode uses a deeper action blue so primary buttons do not read as
+  /// white cards with black text. Light mode keeps the brand accent.
+  Color get primaryAction =>
+      isDark ? Color.lerp(accent, const Color(0xFF0B1220), 0.55)! : accent;
+
+  Color get primaryActionPressed => isDark
+      ? Color.lerp(accentPressed, const Color(0xFF0B1220), 0.62)!
+      : accentPressed;
+
+  LinearGradient get primaryActionGradient => LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: <Color>[
+          primaryAction,
+          isDark
+              ? Color.lerp(accentLight, const Color(0xFF0B1220), 0.35)!
+              : accentLight,
+        ],
+      );
+
+  LinearGradient get primaryActionPressedGradient => LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: <Color>[
+          primaryActionPressed,
+          isDark ? Color.lerp(accent, const Color(0xFF0B1220), 0.45)! : accent,
+        ],
       );
 
   SweepGradient get chartGradient => SweepGradient(
@@ -743,6 +772,10 @@ class _NeuCardState extends State<NeuCard> {
         : (_pressed && interactive ? neu.pressedShadows : neu.extrudedShadows);
 
     Widget box = AnimatedContainer(
+      // Theme/skin switches should apply card surfaces atomically; without a
+      // fresh state the implicit decoration tween would briefly blend dark
+      // card backgrounds with the new theme's text colour.
+      key: ValueKey<String>('${neu.skinId}:${neu.brightness.name}'),
       duration: pressDuration,
       curve: pressCurve,
       padding: widget.padding,
@@ -1097,7 +1130,8 @@ class _NeuButtonState extends State<NeuButton> {
     return switch (widget.tone) {
       NeuButtonTone.neutral =>
         _hovered && !_pressed ? neu.hoverSurface : neu.surfaceColor,
-      NeuButtonTone.primary => _pressed ? neu.accentPressed : neu.accent,
+      NeuButtonTone.primary =>
+        _pressed ? neu.primaryActionPressed : neu.primaryAction,
       NeuButtonTone.danger => neu.danger,
       NeuButtonTone.healthy => neu.healthyButton,
     };
@@ -1108,9 +1142,9 @@ class _NeuButtonState extends State<NeuButton> {
       return null;
     }
     if (_pressed) {
-      return neu.pressedGradient;
+      return neu.primaryActionPressedGradient;
     }
-    return neu.primaryGradient;
+    return neu.primaryActionGradient;
   }
 
   List<BoxShadow>? _resolveShadows(NeuTheme neu) {
@@ -1181,6 +1215,7 @@ class _NeuButtonState extends State<NeuButton> {
     );
 
     final decoratedButton = AnimatedContainer(
+      key: ValueKey<String>('${neu.skinId}:${neu.brightness.name}'),
       duration: duration,
       curve: curve,
       constraints: BoxConstraints(
@@ -1347,6 +1382,7 @@ class _NeuSwitchState extends State<NeuSwitch> {
         (_pressed && _enabled && !reduced) ? NeuMotion.pressedScale : 1.0;
 
     final switchTrack = AnimatedContainer(
+      key: ValueKey<String>('${neu.skinId}:${neu.brightness.name}'),
       duration: stateDuration,
       curve: stateCurve,
       width: 48,
