@@ -256,22 +256,25 @@ class NeuTheme extends ThemeExtension<NeuTheme> {
   List<BoxShadow> get pressedShadows => palette.pressedShadows;
   Color get transparent => palette.transparent;
 
+  Color get primaryGradientStart => palette.primaryGradientStart ?? accent;
+
   LinearGradient get primaryGradient => LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: <Color>[accent, accentLight],
+        colors: <Color>[primaryGradientStart, accentLight],
       );
 
   LinearGradient get pressedGradient => LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: <Color>[accentPressed, accent],
+        colors: <Color>[accentPressed, primaryGradientStart],
       );
 
   /// Dark mode uses a deeper action blue so primary buttons do not read as
   /// white cards with black text. Light mode keeps the brand accent.
-  Color get primaryAction =>
-      isDark ? Color.lerp(accent, const Color(0xFF0B1220), 0.55)! : accent;
+  Color get primaryAction => isDark
+      ? Color.lerp(accent, const Color(0xFF0B1220), 0.55)!
+      : primaryGradientStart;
 
   Color get primaryActionPressed => isDark
       ? Color.lerp(accentPressed, const Color(0xFF0B1220), 0.62)!
@@ -293,7 +296,9 @@ class NeuTheme extends ThemeExtension<NeuTheme> {
         end: Alignment.centerRight,
         colors: <Color>[
           primaryActionPressed,
-          isDark ? Color.lerp(accent, const Color(0xFF0B1220), 0.45)! : accent,
+          isDark
+              ? Color.lerp(accent, const Color(0xFF0B1220), 0.45)!
+              : primaryGradientStart,
         ],
       );
 
@@ -728,6 +733,7 @@ class _NeuCardState extends State<NeuCard> {
   bool _hovered = false;
   bool _pressed = false;
   bool _focused = false;
+  String? _lastThemeKey;
 
   @override
   void dispose() {
@@ -771,12 +777,14 @@ class _NeuCardState extends State<NeuCard> {
         ? null
         : (_pressed && interactive ? neu.pressedShadows : neu.extrudedShadows);
 
+    final themeKey = '${neu.skinId}:${neu.brightness.name}';
+    final themeChanged = _lastThemeKey != null && _lastThemeKey != themeKey;
+    _lastThemeKey = themeKey;
+
     Widget box = AnimatedContainer(
-      // Theme/skin switches should apply card surfaces atomically; without a
-      // fresh state the implicit decoration tween would briefly blend dark
-      // card backgrounds with the new theme's text colour.
-      key: ValueKey<String>('${neu.skinId}:${neu.brightness.name}'),
-      duration: pressDuration,
+      // Theme/skin switches should apply card surfaces atomically without
+      // tearing down child widget state (e.g. scroll positions inside dialogs).
+      duration: themeChanged ? Duration.zero : pressDuration,
       curve: pressCurve,
       padding: widget.padding,
       decoration: BoxDecoration(

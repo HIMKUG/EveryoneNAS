@@ -60,106 +60,9 @@ class _SettingsScreenState extends State<SettingsScreen>
   void _showSkinMarket() {
     showNeuDialog<void>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          final appearance = AppearanceScope.of(context);
-          final query = _searchController.text.trim().toLowerCase();
-          final groups = query.isEmpty
-              ? skinGroups
-              : skinGroups
-                  .map((group) => SkinGroup(
-                        id: group.id,
-                        label: group.label,
-                        skins: group.skins.where((skin) {
-                          return skin.name.toLowerCase().contains(query) ||
-                              group.label.toLowerCase().contains(query);
-                        }).toList(growable: false),
-                      ))
-                  .where((group) => group.skins.isNotEmpty)
-                  .toList(growable: false);
-          return NeuDialog(
-            title: '皮肤市场',
-            subtitle: '搜索名称或分类，点击色板即时预览并应用',
-            maxWidth: 680,
-            actions: <Widget>[
-              NeuButton(
-                label: '恢复柔冰蓝',
-                onPressed: () {
-                  _applyAppearance(
-                      context, () => appearance.setSkin(defaultSkin));
-                  Navigator.of(dialogContext).pop();
-                },
-              ),
-              NeuButton(
-                label: '完成',
-                tone: NeuButtonTone.primary,
-                onPressed: () => Navigator.of(dialogContext).pop(),
-              ),
-            ],
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                NeuInsetField(
-                  controller: _searchController,
-                  hint: '搜索皮肤，例如：赤陶、蓝色、舒适',
-                  prefixIcon: Icons.search_rounded,
-                  onSubmitted: (_) => setDialogState(() {}),
-                ),
-                const SizedBox(height: 12),
-                Flexible(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 420),
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          for (final group in groups) ...<Widget>[
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(2, 10, 2, 7),
-                              child: Text(
-                                group.label,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .labelMedium
-                                    ?.copyWith(
-                                        color: NeuTheme.of(context).accent),
-                              ),
-                            ),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: <Widget>[
-                                for (final skin in group.skins)
-                                  _SkinMarketCard(
-                                    skin: skin,
-                                    selected: appearance.skinId == skin.id,
-                                    onTap: () => _applyAppearance(
-                                      context,
-                                      () => appearance.setSkin(skin),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
-                          if (groups.isEmpty)
-                            Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Text(
-                                '没有匹配的皮肤，请换一个关键词。',
-                                textAlign: TextAlign.center,
-                                style: Theme.of(context).textTheme.bodyMedium,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
+      builder: (dialogContext) => _SkinMarketDialog(
+        searchController: _searchController,
+        onApplyAppearance: _applyAppearance,
       ),
     );
   }
@@ -1751,6 +1654,140 @@ class _SkinMarketCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _SkinMarketDialog extends StatefulWidget {
+  const _SkinMarketDialog({
+    required this.searchController,
+    required this.onApplyAppearance,
+  });
+
+  final TextEditingController searchController;
+  final Future<void> Function(BuildContext triggerContext, VoidCallback change)
+      onApplyAppearance;
+
+  @override
+  State<_SkinMarketDialog> createState() => _SkinMarketDialogState();
+}
+
+class _SkinMarketDialogState extends State<_SkinMarketDialog> {
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appearance = AppearanceScope.of(context);
+    final query = widget.searchController.text.trim().toLowerCase();
+    final groups = query.isEmpty
+        ? skinGroups
+        : skinGroups
+            .map((group) => SkinGroup(
+                  id: group.id,
+                  label: group.label,
+                  skins: group.skins.where((skin) {
+                    return skin.name.toLowerCase().contains(query) ||
+                        group.label.toLowerCase().contains(query);
+                  }).toList(growable: false),
+                ))
+            .where((group) => group.skins.isNotEmpty)
+            .toList(growable: false);
+    final maxListHeight =
+        (MediaQuery.sizeOf(context).height * 0.88 - 270).clamp(180.0, 420.0);
+
+    return NeuDialog(
+      title: '皮肤市场',
+      subtitle: '搜索名称或分类，点击色板即时预览并应用',
+      maxWidth: 680,
+      actions: <Widget>[
+        NeuButton(
+          label: '恢复柔冰蓝',
+          onPressed: () {
+            widget.onApplyAppearance(
+              context,
+              () => appearance.setSkin(defaultSkin),
+            );
+            Navigator.of(context).pop();
+          },
+        ),
+        NeuButton(
+          label: '完成',
+          tone: NeuButtonTone.primary,
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          NeuInsetField(
+            controller: widget.searchController,
+            hint: '搜索皮肤，例如：赤陶、蓝色、舒适',
+            prefixIcon: Icons.search_rounded,
+            onSubmitted: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 12),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxListHeight),
+            child: Scrollbar(
+              controller: _scrollController,
+              thumbVisibility: true,
+              child: SingleChildScrollView(
+                controller: _scrollController,
+                primary: false,
+                padding: const EdgeInsets.only(right: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    for (final group in groups) ...<Widget>[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 10, 2, 7),
+                        child: Text(
+                          group.label,
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelMedium
+                              ?.copyWith(color: NeuTheme.of(context).accent),
+                        ),
+                      ),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          for (final skin in group.skins)
+                            _SkinMarketCard(
+                              skin: skin,
+                              selected: appearance.skinId == skin.id,
+                              onTap: () => widget.onApplyAppearance(
+                                context,
+                                () => appearance.setSkin(skin),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                    if (groups.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          '没有匹配的皮肤，请换一个关键词。',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

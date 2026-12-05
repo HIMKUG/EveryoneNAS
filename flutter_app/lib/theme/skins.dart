@@ -151,8 +151,8 @@ Color _ensureReadableInk(Color source, Color background, {required double target
 
 Color _ensureInkContrast(Color source, Color ink) {
   final towards = relativeLuminance(ink) > 0.32
-      ? const Color(0xFFFFFFFF)
-      : const Color(0xFF000000);
+      ? const Color(0xFF000000)
+      : const Color(0xFFFFFFFF);
   var candidate = source;
   for (var step = 0; step <= 24; step++) {
     candidate = mixColor(source, towards, step / 24 * 0.8);
@@ -195,6 +195,7 @@ class SkinPalette {
     required this.accent,
     required this.accentLight,
     required this.accentPressed,
+    this.primaryGradientStart,
     required this.accentSoft,
     required this.onAccent,
     required this.healthy,
@@ -240,6 +241,7 @@ class SkinPalette {
   final Color accent;
   final Color accentLight;
   final Color accentPressed;
+  final Color? primaryGradientStart;
   final Color accentSoft;
   final Color onAccent;
   final Color healthy;
@@ -285,6 +287,7 @@ class SkinPalette {
     Color? accent,
     Color? accentLight,
     Color? accentPressed,
+    Color? primaryGradientStart,
     Color? accentSoft,
     Color? onAccent,
     Color? healthy,
@@ -330,6 +333,7 @@ class SkinPalette {
       accent: accent ?? this.accent,
       accentLight: accentLight ?? this.accentLight,
       accentPressed: accentPressed ?? this.accentPressed,
+      primaryGradientStart: primaryGradientStart ?? this.primaryGradientStart,
       accentSoft: accentSoft ?? this.accentSoft,
       onAccent: onAccent ?? this.onAccent,
       healthy: healthy ?? this.healthy,
@@ -382,6 +386,14 @@ class SkinPalette {
       accent: color(accent, other.accent),
       accentLight: color(accentLight, other.accentLight),
       accentPressed: color(accentPressed, other.accentPressed),
+      primaryGradientStart: (primaryGradientStart == null &&
+              other.primaryGradientStart == null)
+          ? null
+          : Color.lerp(
+              primaryGradientStart ?? accent,
+              other.primaryGradientStart ?? other.accent,
+              t,
+            ),
       accentSoft: color(accentSoft, other.accentSoft),
       onAccent: color(onAccent, other.onAccent),
       healthy: color(healthy, other.healthy),
@@ -436,6 +448,7 @@ class SkinPalette {
         other.accent == accent &&
         other.accentLight == accentLight &&
         other.accentPressed == accentPressed &&
+        other.primaryGradientStart == primaryGradientStart &&
         other.accentSoft == accentSoft &&
         other.onAccent == onAccent &&
         other.healthy == healthy &&
@@ -483,6 +496,7 @@ class SkinPalette {
         accent,
         accentLight,
         accentPressed,
+        primaryGradientStart ?? accent,
         accentSoft,
         onAccent,
         healthy,
@@ -556,7 +570,7 @@ SkinPalette buildDerivedPalette({
     ensureReadableAccent(accentSource, canvas, dark),
   );
   final accentLight = _ensureInkContrast(
-    ensureReadableAccent(mixColor(accent, onAccent, 0.12), canvas, dark),
+    ensureReadableAccent(mixColor(accent, white, 0.12), canvas, dark),
     onAccent,
   );
   final accentPressed = _ensureInkContrast(
@@ -638,15 +652,44 @@ SkinPalette buildDerivedPalette({
   );
 }
 
-({SkinPalette light, SkinPalette dark}) monoSkin(Color seed) {
+({SkinPalette light, SkinPalette dark}) monoSkin(
+  Color seed, {
+  bool lightGradientToWhite = false,
+}) {
   const white = Color(0xFFFFFFFF);
   const black = Color(0xFF000000);
+  final lightBase = buildDerivedPalette(
+    canvas: mixColor(seed, white, 0.84),
+    accentSource: seed,
+    brightness: Brightness.light,
+  );
+  final light = lightGradientToWhite
+      ? () {
+          final ink = pickContrastInk(seed);
+          return lightBase.copyWith(
+            accent: contrastRatio(ink, lightBase.accent) >= 4.5
+                ? lightBase.accent
+                : _ensureInkContrast(lightBase.accent, ink),
+            primaryGradientStart: seed,
+            accentLight: white,
+            onAccent: ink,
+            accentPressed: _ensureInkContrast(
+              mixColor(seed, lightBase.textPrimary, 0.12),
+              ink,
+            ),
+            primaryButtonShadows: <BoxShadow>[
+              BoxShadow(
+                color: lightBase.textPrimary.withValues(alpha: 0.12),
+                offset: const Offset(0, 6),
+                blurRadius: 14,
+                spreadRadius: -2,
+              ),
+            ],
+          );
+        }()
+      : lightBase;
   return (
-    light: buildDerivedPalette(
-      canvas: mixColor(seed, white, 0.84),
-      accentSource: seed,
-      brightness: Brightness.light,
-    ),
+    light: light,
     dark: buildDerivedPalette(
       canvas: mixColor(seed, black, 0.74),
       accentSource: seed,
@@ -1021,8 +1064,12 @@ final SkinDefinition terracottaSkin = SkinDefinition(
   dark: _terracottaDark(),
 );
 
-SkinDefinition _mono(String name, Color seed) {
-  final palettes = monoSkin(seed);
+SkinDefinition _mono(
+  String name,
+  Color seed, {
+  bool lightGradientToWhite = false,
+}) {
+  final palettes = monoSkin(seed, lightGradientToWhite: lightGradientToWhite);
   final argb = seed.toARGB32().toRadixString(16).padLeft(8, '0').toUpperCase();
   return SkinDefinition(
     id: 'skin_mono_$argb',
@@ -1095,18 +1142,18 @@ final List<SkinGroup> monoSkinGroups = <SkinGroup>[
     _mono('玉色', const Color(0xFFB8DED0)),
   ]),
   _monoGroup(SkinGroupId.warmWhite, '暖白', <SkinDefinition>[
-    _mono('嫩菊', const Color(0xFFE2E7BF)),
-    _mono('鹅黄', const Color(0xFFF9FFD3)),
-    _mono('豆白', const Color(0xFFFAFBE6)),
-    _mono('宣纸', const Color(0xFFF9F2E0)),
-    _mono('霜白', const Color(0xFFFFFBF8)),
-    _mono('云白', const Color(0xFFF5F4F7)),
-    _mono('烟白', const Color(0xFFE3E3E5)),
-    _mono('茶白', const Color(0xFFE6E3C5)),
-    _mono('米霜', const Color(0xFFF6F9E4)),
-    _mono('麦驼', const Color(0xFFEAD0B0)),
-    _mono('深驼', const Color(0xFFDDCDB7)),
-    _mono('檀棕', const Color(0xFFBA8677)),
+    _mono('嫩菊', const Color(0xFFE2E7BF), lightGradientToWhite: true),
+    _mono('鹅黄', const Color(0xFFF9FFD3), lightGradientToWhite: true),
+    _mono('豆白', const Color(0xFFFAFBE6), lightGradientToWhite: true),
+    _mono('宣纸', const Color(0xFFF9F2E0), lightGradientToWhite: true),
+    _mono('霜白', const Color(0xFFFFFBF8), lightGradientToWhite: true),
+    _mono('云白', const Color(0xFFF5F4F7), lightGradientToWhite: true),
+    _mono('烟白', const Color(0xFFE3E3E5), lightGradientToWhite: true),
+    _mono('茶白', const Color(0xFFE6E3C5), lightGradientToWhite: true),
+    _mono('米霜', const Color(0xFFF6F9E4), lightGradientToWhite: true),
+    _mono('麦驼', const Color(0xFFEAD0B0), lightGradientToWhite: true),
+    _mono('深驼', const Color(0xFFDDCDB7), lightGradientToWhite: true),
+    _mono('檀棕', const Color(0xFFBA8677), lightGradientToWhite: true),
   ]),
   _monoGroup(SkinGroupId.pinkViolet, '粉紫', <SkinDefinition>[
     _mono('丁香', const Color(0xFFA48CE6)),
@@ -1131,7 +1178,7 @@ final List<SkinGroup> monoSkinGroups = <SkinGroup>[
     _mono('鎏金', const Color(0xFFFFC32D)),
     _mono('明黄', const Color(0xFFFFCF14)),
     _mono('蜜黄', const Color(0xFFFFE677)),
-    _mono('稚黄', const Color(0xFFFEF99D)),
+    _mono('稚黄', const Color(0xFFFEF99D), lightGradientToWhite: true),
   ]),
 ];
 

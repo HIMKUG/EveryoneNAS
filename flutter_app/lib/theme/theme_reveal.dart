@@ -34,6 +34,7 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
     with SingleTickerProviderStateMixin {
   final GlobalKey _boundaryKey = GlobalKey();
   late final AnimationController _controller;
+  CurvedAnimation? _curved;
   Animation<double>? _radius;
   ui.Image? _oldImage;
   Offset _origin = Offset.zero;
@@ -132,12 +133,11 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
     final duration = NeuMotion.resolveReveal(context);
     _controller.duration =
         duration <= Duration.zero ? const Duration(milliseconds: 1) : duration;
-    _radius = Tween<double>(begin: 0, end: _maxRadius).animate(
-      CurvedAnimation(
-        parent: _controller,
-        curve: NeuMotion.resolveRevealCurve(context),
-      ),
+    _curved = CurvedAnimation(
+      parent: _controller,
+      curve: NeuMotion.resolveRevealCurve(context),
     );
+    _radius = Tween<double>(begin: 0, end: _maxRadius).animate(_curved!);
     try {
       applyChange();
     } on Object {
@@ -165,14 +165,15 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
   }
 
   void _handleStatus(AnimationStatus status) {
-    if (status == AnimationStatus.completed ||
-        status == AnimationStatus.dismissed) {
+    if (status == AnimationStatus.completed) {
       _cancelReveal();
     }
   }
 
   void _cancelReveal() {
     _controller.stop();
+    _curved?.dispose();
+    _curved = null;
     _radius = null;
     _oldImage?.dispose();
     _oldImage = null;
@@ -201,6 +202,8 @@ class ThemeRevealHostState extends State<ThemeRevealHost>
   void dispose() {
     _switchToken++;
     _controller.removeStatusListener(_handleStatus);
+    _curved?.dispose();
+    _curved = null;
     _controller.dispose();
     _oldImage?.dispose();
     _oldImage = null;
