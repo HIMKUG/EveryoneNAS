@@ -3,6 +3,7 @@
 // NeuDropdown / NeuProgressBar 公开 API，并新增 NeuStatusBadge / StorageDonutRing /
 // BrandLogoMark / BrandLogoFull。
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -34,15 +35,32 @@ abstract final class NeuMotion {
   static const Duration modalDuration = Duration(milliseconds: 240);
   static const Duration revealDuration = Duration(milliseconds: 280);
   static const Duration sheetDuration = Duration(milliseconds: 420);
+  static const Duration pulsePeriod = Duration(milliseconds: 1100);
+  static const Duration pulseBlend = Duration(milliseconds: 900);
+  static const Duration skeletonPeriod = Duration(milliseconds: 900);
+  static const Duration skeletonBlend = Duration(milliseconds: 820);
+  static const Duration staggerUnit = Duration(milliseconds: 24);
+  static const Duration staggerMaxDelay = Duration(milliseconds: 144);
+  static const Duration staggerBlend = Duration(milliseconds: 260);
 
   static const Curve pressCurve = enterCurve;
   static const Duration stateDuration = pageEnterDuration;
   static const Curve stateCurve = enterCurve;
+  static const Curve pulseCurve = Curves.easeInOutSine;
+  static const Curve skeletonCurve = Curves.easeInOut;
 
   static const Duration reducedDuration = Duration(milliseconds: 100);
   static const Curve reducedCurve = Curves.easeOut;
 
   static MotionSpeed speed = MotionSpeed.balanced;
+
+  static Duration staggerDelay(int index) {
+    final step = staggerUnit.inMilliseconds;
+    final maxDelay = staggerMaxDelay.inMilliseconds;
+    return Duration(
+      milliseconds: math.min(math.max(index, 0) * step, maxDelay),
+    );
+  }
 
   static const double pressedScale = 0.968;
   static const double cardPressedScale = 0.985;
@@ -164,7 +182,17 @@ abstract final class NeuSpace {
 /// 布局与平台 Token；组件颜色统一从 [NeuTheme] 读取。
 abstract final class NeuTokens {
   static const String appFontFamily = 'SourceHanSansSC';
+  static const List<String> appFontFamilyFallback = <String>[
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'Segoe UI',
+    'Noto Sans SC',
+    'Noto Sans CJK SC',
+    'Roboto',
+    'sans-serif',
+  ];
   static const double breakpointWide = 840.0;
+  static const double maxContentWidth = 1180.0;
 
   static const double minTouchTarget = 42.0;
   static const double minMobileTouchTarget = 46.0;
@@ -404,9 +432,61 @@ ThemeData buildLanVaultTheme({
     motionSpeed: motionSpeed,
   );
 
+  final textTheme = TextTheme(
+    headlineSmall: TextStyle(
+      color: activePalette.textPrimary,
+      fontSize: 24,
+      fontWeight: FontWeight.w700,
+      letterSpacing: 0,
+    ),
+    titleLarge: TextStyle(
+      color: activePalette.textPrimary,
+      fontSize: 20,
+      fontWeight: FontWeight.w700,
+      height: 1.3,
+    ),
+    titleMedium: TextStyle(
+      color: activePalette.textPrimary,
+      fontSize: 16,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 0,
+    ),
+    titleSmall: TextStyle(
+      color: activePalette.textPrimary,
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    ),
+    bodyMedium: TextStyle(
+      color: activePalette.textPrimary,
+      fontSize: 14,
+      height: 1.45,
+    ),
+    bodySmall: TextStyle(
+      color: activePalette.textSecondary,
+      fontSize: 13,
+      height: 1.4,
+    ),
+    labelLarge: TextStyle(
+      color: activePalette.textPrimary,
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    ),
+    labelMedium: TextStyle(
+      color: activePalette.textSecondary,
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
+    ),
+    labelSmall: TextStyle(
+      color: activePalette.textSecondary,
+      fontSize: 11,
+      fontWeight: FontWeight.w600,
+    ),
+  ).apply(fontFamilyFallback: NeuTokens.appFontFamilyFallback);
+
   return ThemeData(
     useMaterial3: true,
     fontFamily: NeuTokens.appFontFamily,
+    fontFamilyFallback: NeuTokens.appFontFamilyFallback,
     colorScheme: colorScheme,
     scaffoldBackgroundColor: activePalette.canvas,
     canvasColor: activePalette.canvas,
@@ -415,45 +495,7 @@ ThemeData buildLanVaultTheme({
       backgroundColor: activePalette.surface,
       barrierColor: activePalette.dialogBarrier,
     ),
-    textTheme: TextTheme(
-      headlineSmall: TextStyle(
-        color: activePalette.textPrimary,
-        fontSize: 24,
-        fontWeight: FontWeight.w700,
-        letterSpacing: -0.4,
-      ),
-      titleMedium: TextStyle(
-        color: activePalette.textPrimary,
-        fontSize: 16,
-        fontWeight: FontWeight.w600,
-        letterSpacing: -0.2,
-      ),
-      titleSmall: TextStyle(
-        color: activePalette.textPrimary,
-        fontSize: 14,
-        fontWeight: FontWeight.w600,
-      ),
-      bodyMedium: TextStyle(
-        color: activePalette.textPrimary,
-        fontSize: 14,
-        height: 1.45,
-      ),
-      bodySmall: TextStyle(
-        color: activePalette.textSecondary,
-        fontSize: 13,
-        height: 1.4,
-      ),
-      labelLarge: TextStyle(
-        color: activePalette.textPrimary,
-        fontSize: 14,
-        fontWeight: FontWeight.w600,
-      ),
-      labelMedium: TextStyle(
-        color: activePalette.textSecondary,
-        fontSize: 12,
-        fontWeight: FontWeight.w600,
-      ),
-    ),
+    textTheme: textTheme,
     extensions: <ThemeExtension<dynamic>>[neu],
   );
 }
@@ -522,6 +564,7 @@ class StorageDonutRing extends StatelessWidget {
     final percent = (clamped * 100).round();
     final isCompact = size < 84;
     final neu = NeuTheme.of(context);
+    final numberSize = isCompact ? 15.0 : 22.0;
 
     return RepaintBoundary(
       child: Semantics(
@@ -544,17 +587,35 @@ class StorageDonutRing extends StatelessWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Text(
-                        '${(animatedValue * 100).round()}%',
-                        style: TextStyle(
-                          color: neu.textPrimary,
-                          fontSize: isCompact ? 15 : 22,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.5,
-                          fontFeatures: const <FontFeature>[
-                            FontFeature.tabularFigures(),
-                          ],
-                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: <Widget>[
+                          Text(
+                            '${(animatedValue * 100).round()}',
+                            style: TextStyle(
+                              color: neu.textPrimary,
+                              fontSize: numberSize,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.5,
+                              fontFeatures: const <FontFeature>[
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                          Text(
+                            '%',
+                            style: TextStyle(
+                              color: neu.textSecondary,
+                              fontSize: numberSize * 0.6,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const <FontFeature>[
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                       if (centerLabel.isNotEmpty)
                         Text(
@@ -629,6 +690,21 @@ class _StorageDonutPainter extends CustomPainter {
       false,
       progressPaint,
     );
+
+    if (progress > 0.02) {
+      final endAngle = -math.pi / 2 + math.pi * 2 * progress;
+      final endCenter = Offset(
+        center.dx + math.cos(endAngle) * radius,
+        center.dy + math.sin(endAngle) * radius,
+      );
+      final dotRadius = strokeWidth * 0.225;
+      final glowPaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.30)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, strokeWidth * 0.45);
+      canvas.drawCircle(endCenter, dotRadius * 1.55, glowPaint);
+      final dotPaint = Paint()..color = Colors.white.withValues(alpha: 0.92);
+      canvas.drawCircle(endCenter, dotRadius, dotPaint);
+    }
   }
 
   @override
@@ -713,6 +789,7 @@ class NeuCard extends StatefulWidget {
     this.borderColor,
     this.semanticLabel,
     this.onTap,
+    this.hoverable = false,
   });
 
   final Widget child;
@@ -723,6 +800,9 @@ class NeuCard extends StatefulWidget {
   final Color? borderColor;
   final String? semanticLabel;
   final VoidCallback? onTap;
+
+  /// 无点击行为时仍启用与可点击卡片一致的悬停反馈。
+  final bool hoverable;
 
   @override
   State<NeuCard> createState() => _NeuCardState();
@@ -759,6 +839,7 @@ class _NeuCardState extends State<NeuCard> {
     final neu = NeuTheme.of(context);
     final resolvedRadius = widget.radius ?? neu.borderRadius;
     final interactive = widget.onTap != null;
+    final hoverFeedback = interactive || widget.hoverable;
     final reduced = NeuMotion.isReduced(context);
     final pressDuration = NeuMotion.resolvePress(context);
     final pressCurve = NeuMotion.resolvePressCurve(context);
@@ -766,11 +847,13 @@ class _NeuCardState extends State<NeuCard> {
     final resolvedBg = widget.backgroundColor ??
         (widget.inset
             ? neu.insetColor
-            : (_hovered && interactive ? neu.hoverSurface : neu.surfaceColor));
+            : (_hovered && hoverFeedback
+                ? neu.hoverSurface
+                : neu.surfaceColor));
     final resolvedBorder = widget.borderColor ??
         (widget.inset
             ? neu.hairlineBorder
-            : ((_hovered || _focused) && interactive
+            : ((_hovered && hoverFeedback) || (_focused && interactive)
                 ? neu.accent.withValues(alpha: _focused ? 0.55 : 0.35)
                 : neu.hairlineBorder));
     final resolvedShadows = widget.inset
@@ -799,60 +882,72 @@ class _NeuCardState extends State<NeuCard> {
       child: widget.child,
     );
 
-    if (interactive) {
-      final targetScale =
-          (_pressed && !reduced) ? NeuMotion.cardPressedScale : 1.0;
+    if (hoverFeedback) {
+      final targetScale = interactive && _pressed && !reduced
+          ? NeuMotion.cardPressedScale
+          : 1.0;
       final targetOffsetY = (_hovered && !_pressed && !reduced)
           ? -1.5
           : (_pressed && !reduced ? 1.0 : 0.0);
-      box = Focus(
-        focusNode: _focusNode,
-        onFocusChange: (value) {
-          if (_focused != value) {
-            setState(() => _focused = value);
-          }
+      Widget animatedBox = TweenAnimationBuilder<double>(
+        tween: Tween<double>(end: targetOffsetY),
+        duration: pressDuration,
+        curve: pressCurve,
+        builder: (context, dy, inner) {
+          return Transform.translate(
+            offset: Offset(0, dy),
+            child: inner,
+          );
         },
-        onKeyEvent: _handleKey,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() {
-            _hovered = false;
-            _pressed = false;
-          }),
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (_) => setState(() => _pressed = true),
-            onTapUp: (_) => setState(() => _pressed = false),
-            onTapCancel: () => setState(() => _pressed = false),
-            onTap: widget.onTap,
-            child: TweenAnimationBuilder<double>(
-              tween: Tween<double>(end: targetOffsetY),
-              duration: pressDuration,
-              curve: pressCurve,
-              builder: (context, dy, inner) {
-                return Transform.translate(
-                  offset: Offset(0, dy),
-                  child: inner,
-                );
-              },
-              child: TweenAnimationBuilder<double>(
-                tween: Tween<double>(end: targetScale),
-                duration: pressDuration,
-                curve: pressCurve,
-                builder: (context, scale, inner) {
-                  return Transform.scale(
-                    scale: scale,
-                    alignment: Alignment.center,
-                    child: inner,
-                  );
-                },
-                child: box,
-              ),
-            ),
-          ),
+        child: TweenAnimationBuilder<double>(
+          tween: Tween<double>(end: targetScale),
+          duration: pressDuration,
+          curve: pressCurve,
+          builder: (context, scale, inner) {
+            return Transform.scale(
+              scale: scale,
+              alignment: Alignment.center,
+              child: inner,
+            );
+          },
+          child: box,
         ),
       );
+
+      if (interactive) {
+        animatedBox = Focus(
+          focusNode: _focusNode,
+          onFocusChange: (value) {
+            if (_focused != value) {
+              setState(() => _focused = value);
+            }
+          },
+          onKeyEvent: _handleKey,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() {
+              _hovered = false;
+              _pressed = false;
+            }),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (_) => setState(() => _pressed = true),
+              onTapUp: (_) => setState(() => _pressed = false),
+              onTapCancel: () => setState(() => _pressed = false),
+              onTap: widget.onTap,
+              child: animatedBox,
+            ),
+          ),
+        );
+      } else {
+        animatedBox = MouseRegion(
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: animatedBox,
+        );
+      }
+      box = animatedBox;
     }
 
     final wrapped = RepaintBoundary(child: box);
@@ -908,6 +1003,68 @@ class NeuAnimatedExpand extends StatelessWidget {
             child: child,
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 轻量错峰入场：列表项首次出现时做极短的透明度和上移过渡。
+///
+/// 动画只执行一次，父级轮询刷新重建时保持最终状态，不会反复闪烁；
+/// 开启系统「减弱动态效果」时直接返回 child。
+class NeuStaggeredFadeIn extends StatefulWidget {
+  const NeuStaggeredFadeIn({
+    super.key,
+    required this.index,
+    required this.child,
+  });
+
+  final int index;
+  final Widget child;
+
+  @override
+  State<NeuStaggeredFadeIn> createState() => _NeuStaggeredFadeInState();
+}
+
+class _NeuStaggeredFadeInState extends State<NeuStaggeredFadeIn> {
+  Timer? _delayTimer;
+  bool _visible = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final delay = NeuMotion.staggerDelay(widget.index);
+    if (delay == Duration.zero) {
+      _visible = true;
+    } else {
+      _delayTimer = Timer(delay, () {
+        if (mounted) setState(() => _visible = true);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _delayTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (NeuMotion.isReduced(context)) return widget.child;
+    final duration = NeuMotion.scaleDuration(
+      NeuMotion.staggerBlend,
+      NeuMotion.resolveSpeed(context),
+    );
+    return AnimatedOpacity(
+      opacity: _visible ? 1 : 0,
+      duration: duration,
+      curve: NeuMotion.enterCurve,
+      child: AnimatedContainer(
+        duration: duration,
+        curve: NeuMotion.enterCurve,
+        transform: Matrix4.translationValues(0, _visible ? 0 : 8, 0),
+        child: widget.child,
       ),
     );
   }
@@ -2357,17 +2514,48 @@ class NeuEmptyState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final neu = NeuTheme.of(context);
+    final ringAlpha = neu.isDark ? 0.08 : 0.075;
     return NeuCard(
       inset: true,
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          NeuIconBadge(
-            icon: icon,
-            size: 46,
-            iconSize: 22,
-            radius: NeuRadius.pill,
+          SizedBox(
+            width: 86,
+            height: 86,
+            child: Stack(
+              alignment: Alignment.center,
+              children: <Widget>[
+                Container(
+                  width: 86,
+                  height: 86,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: neu.accent.withValues(alpha: ringAlpha),
+                    ),
+                  ),
+                ),
+                Container(
+                  width: 66,
+                  height: 66,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: neu.accent.withValues(alpha: ringAlpha * 1.6),
+                    ),
+                  ),
+                ),
+                NeuIconBadge(
+                  icon: icon,
+                  size: 46,
+                  iconSize: 22,
+                  radius: NeuRadius.pill,
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 12),
           Text(
@@ -2386,6 +2574,212 @@ class NeuEmptyState extends StatelessWidget {
             action!,
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// 统一内容宽度约束容器：宽屏居中限制到 [NeuTokens.maxContentWidth]，避免超宽屏卡片拉散。
+class NeuPageContainer extends StatelessWidget {
+  const NeuPageContainer({
+    super.key,
+    required this.child,
+    this.maxWidth = NeuTokens.maxContentWidth,
+  });
+
+  final Widget child;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: isWide ? maxWidth : double.infinity,
+        ),
+        child: child,
+      ),
+    );
+  }
+}
+
+/// 统一页面头部：与总览页视觉基线对齐（大标题 + 可选副标题 + 右侧操作区）。
+class NeuPageHeader extends StatelessWidget {
+  const NeuPageHeader({
+    super.key,
+    this.title,
+    this.subtitle,
+    this.meta,
+    this.actions = const <Widget>[],
+  });
+
+  final String? title;
+  final String? subtitle;
+  final Widget? meta;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    final hasLeft = (title != null && title!.isNotEmpty) ||
+        (subtitle != null && subtitle!.isNotEmpty) ||
+        meta != null;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        if (hasLeft)
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (title != null && title!.isNotEmpty)
+                  Text(
+                    title!,
+                    style: textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
+                  if (title != null && title!.isNotEmpty)
+                    const SizedBox(height: 4),
+                  Text(subtitle!, style: textTheme.bodySmall),
+                ],
+                if (meta != null) ...<Widget>[
+                  if ((title != null && title!.isNotEmpty) ||
+                      (subtitle != null && subtitle!.isNotEmpty))
+                    const SizedBox(height: 6),
+                  meta!,
+                ],
+              ],
+            ),
+          )
+        else
+          const Spacer(),
+        if (actions.isNotEmpty) ...<Widget>[
+          const SizedBox(width: NeuSpace.sm),
+          for (var i = 0; i < actions.length; i++) ...<Widget>[
+            if (i > 0) const SizedBox(width: NeuSpace.sm),
+            actions[i],
+          ],
+        ],
+      ],
+    );
+  }
+}
+
+/// 轻拟态骨架屏卡片：与总览页骨架复用同一套呼吸节奏，尊重系统「减弱动态效果」。
+class NeuSkeletonCard extends StatefulWidget {
+  const NeuSkeletonCard({
+    super.key,
+    this.rows = 3,
+    this.compact = false,
+  });
+
+  final int rows;
+  final bool compact;
+
+  @override
+  State<NeuSkeletonCard> createState() => _NeuSkeletonCardState();
+}
+
+class _NeuSkeletonCardState extends State<NeuSkeletonCard> {
+  Timer? _pulseTimer;
+  bool _bright = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _pulseTimer = Timer.periodic(NeuMotion.skeletonPeriod, (_) {
+      if (mounted) setState(() => _bright = !_bright);
+    });
+  }
+
+  @override
+  void dispose() {
+    _pulseTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    final reduced = NeuMotion.isReduced(context);
+    final duration = reduced ? Duration.zero : NeuMotion.skeletonBlend;
+    final fill = neu.insetSurface;
+    final highlight = Color.lerp(
+      neu.insetSurface,
+      neu.surface,
+      neu.isDark ? 0.30 : 0.55,
+    )!;
+
+    Widget bar({required double height, double? width}) {
+      return Container(
+        height: height,
+        width: width,
+        decoration: BoxDecoration(
+          color: highlight,
+          borderRadius: const BorderRadius.all(Radius.circular(NeuRadius.pill)),
+        ),
+      );
+    }
+
+    return AnimatedOpacity(
+      opacity: reduced ? 0.85 : (_bright ? 0.92 : 0.52),
+      duration: duration,
+      curve: NeuMotion.skeletonCurve,
+      child: Container(
+        padding: EdgeInsets.all(widget.compact ? 14 : 18),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: <Color>[fill, highlight],
+          ),
+          borderRadius: const BorderRadius.all(Radius.circular(NeuRadius.card)),
+          border: Border.all(
+            color: neu.hairlineBorder.withValues(alpha: 0.7),
+            width: 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            for (var i = 0; i < widget.rows; i++) ...<Widget>[
+              if (i > 0) SizedBox(height: widget.compact ? 12 : 16),
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: widget.compact ? 34 : 40,
+                    height: widget.compact ? 34 : 40,
+                    decoration: BoxDecoration(
+                      color: highlight,
+                      borderRadius: const BorderRadius.all(
+                        Radius.circular(NeuRadius.control),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        bar(height: 13, width: i.isEven ? 156 : 124),
+                        const SizedBox(height: 8),
+                        bar(height: 10, width: i.isEven ? 240 : 188),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  bar(height: 22, width: 58),
+                ],
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

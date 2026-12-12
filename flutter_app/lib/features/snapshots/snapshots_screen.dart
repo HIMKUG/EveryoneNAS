@@ -47,9 +47,14 @@ class _BindingOptionItem {
 /// - 版本归档（v2 Catalog Archive）：按组规则目标绑定浏览游标分页目录、筛选源已删除条目、查看单文件版本历史并恢复到安全目录
 /// - 修复校验页内置一键触发 trigger_bit_rot_scrub 巡检并展示已校验/损坏/自愈块数
 class SnapshotsScreen extends StatefulWidget {
-  const SnapshotsScreen({super.key, required this.bridge});
+  const SnapshotsScreen({
+    super.key,
+    required this.bridge,
+    this.embedded = false,
+  });
 
   final LanVaultBridge bridge;
+  final bool embedded;
 
   @override
   State<SnapshotsScreen> createState() => _SnapshotsScreenState();
@@ -454,7 +459,6 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final textTheme = Theme.of(context).textTheme;
     final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
 
     final vaultOptions = <NeuDropdownOption<String>>[
@@ -471,50 +475,39 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
 
     return SingleChildScrollView(
       padding: EdgeInsets.all(isWide ? NeuSpace.lg : NeuSpace.md),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          if (isWide) ...<Widget>[
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text('快照', style: textTheme.headlineSmall),
-                      const SizedBox(height: 4),
-                      Text(
-                        '基于 GFS 的历史版本、组归档目录与数据恢复',
-                        style: textTheme.bodySmall,
-                      ),
-                    ],
+      child: NeuPageContainer(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (isWide) ...<Widget>[
+              NeuPageHeader(
+                title: widget.embedded ? null : '历史版本',
+                subtitle: '基于 GFS 的历史版本、组归档目录与数据恢复',
+                actions: <Widget>[
+                  SizedBox(
+                    width: 210,
+                    child: NeuDropdown<String>(
+                      options: vaultOptions,
+                      value: _selectedVaultId,
+                      prefixIcon: Icons.layers_outlined,
+                      onChanged: (val) {
+                        if (val != null) {
+                          setState(() => _selectedVaultId = val);
+                          _loadData();
+                        }
+                      },
+                    ),
                   ),
-                ),
-                SizedBox(
-                  width: 210,
-                  child: NeuDropdown<String>(
-                    options: vaultOptions,
-                    value: _selectedVaultId,
-                    prefixIcon: Icons.layers_outlined,
-                    onChanged: (val) {
-                      if (val != null) {
-                        setState(() => _selectedVaultId = val);
-                        _loadData();
-                      }
-                    },
+                  NeuButton(
+                    label: '刷新',
+                    icon: Icons.refresh_rounded,
+                    loading: _loading,
+                    onPressed: _loadData,
                   ),
-                ),
-                const SizedBox(width: NeuSpace.sm),
-                NeuButton(
-                  label: '刷新',
-                  icon: Icons.refresh_rounded,
-                  loading: _loading,
-                  onPressed: _loadData,
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-          ] else ...<Widget>[
+                ],
+              ),
+              const SizedBox(height: 18),
+            ] else ...<Widget>[
             Row(
               children: <Widget>[
                 Expanded(
@@ -582,6 +575,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
             ),
           ),
         ],
+        ),
       ),
     );
   }
@@ -691,12 +685,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
           ),
           const SizedBox(height: 14),
           if (_loadingCatalog && _catalogEntries.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Center(
-                child: Text('正在加载目录归档…', style: textTheme.bodySmall),
-              ),
-            )
+            const NeuSkeletonCard(rows: 2, compact: true)
           else if (_catalogEntries.isEmpty)
             NeuEmptyState(
               icon: Icons.inventory_2_outlined,
@@ -806,12 +795,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
     final neu = NeuTheme.of(context);
 
     if (_loading && _snapshots.isEmpty) {
-      return NeuCard(
-        padding: const EdgeInsets.all(24),
-        child: Center(
-          child: Text('正在加载历史快照…', style: textTheme.bodySmall),
-        ),
-      );
+      return const NeuSkeletonCard(rows: 3);
     }
 
     if (_loadFailed && _snapshots.isEmpty) {
@@ -1106,8 +1090,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
                                 textAlign: TextAlign.center,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: textTheme.labelMedium?.copyWith(
-                                  fontSize: 11,
+                                style: textTheme.labelSmall?.copyWith(
                                   color: isSelected
                                       ? neu.accent
                                       : neu.textSecondary,
@@ -1651,8 +1634,7 @@ class _ScrubMetricTile extends StatelessWidget {
         children: <Widget>[
           Text(
             value,
-            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-              fontSize: 20,
+            style: Theme.of(context).textTheme.titleLarge?.copyWith(
               color: color,
               fontFeatures: const <FontFeature>[
                 FontFeature.tabularFigures(),

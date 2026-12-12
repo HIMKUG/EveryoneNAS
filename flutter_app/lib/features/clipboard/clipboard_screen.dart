@@ -82,8 +82,12 @@ class _ClipboardScreenState extends State<ClipboardScreen>
     List<TransferHistoryModel> history,
     List<OutboxMessageViewModel> outgoing,
   ) {
-    final hFirst = history.isEmpty ? '' : '${history.first.id}:${history.first.createdAtSecs}';
-    final hLast = history.isEmpty ? '' : '${history.last.id}:${history.last.createdAtSecs}';
+    final hFirst = history.isEmpty
+        ? ''
+        : '${history.first.id}:${history.first.createdAtSecs}';
+    final hLast = history.isEmpty
+        ? ''
+        : '${history.last.id}:${history.last.createdAtSecs}';
     final oSig = outgoing
         .map((e) => '${e.clientMsgId}:${e.overallStatus}:${e.targets.length}')
         .join(',');
@@ -644,69 +648,71 @@ class _ClipboardScreenState extends State<ClipboardScreen>
               ),
             ),
           Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: <Widget>[
-          _RoundActionButton(
-            icon: Icons.add_rounded,
-            tooltip: '发送文件',
-            onPressed: enabled ? _pickAndSendFile : null,
-          ),
-          const SizedBox(width: 8),
-          _RoundActionButton(
-            icon: Icons.content_paste_rounded,
-            tooltip: '粘贴本机剪贴板',
-            onPressed: enabled ? _pasteFromClipboard : null,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 42, maxHeight: 110),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: neu.surface,
-                borderRadius: const BorderRadius.all(Radius.circular(22)),
-                border: Border.all(color: neu.hairlineBorder),
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              _RoundActionButton(
+                icon: Icons.add_rounded,
+                tooltip: '发送文件',
+                onPressed: enabled ? _pickAndSendFile : null,
               ),
-              child: Focus(
-                onKeyEvent: (_, event) {
-                  if (event is KeyDownEvent &&
-                      (event.logicalKey == LogicalKeyboardKey.enter ||
-                          event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
-                      !HardwareKeyboard.instance.isShiftPressed &&
-                      !HardwareKeyboard.instance.isControlPressed &&
-                      !HardwareKeyboard.instance.isAltPressed) {
-                    if (enabled) {
-                      unawaited(_sendText());
-                    }
-                    return KeyEventResult.handled;
-                  }
-                  return KeyEventResult.ignored;
-                },
-                child: TextField(
-                  controller: _inputController,
-                  enabled: enabled,
-                  minLines: 1,
-                  maxLines: 4,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => unawaited(_sendText()),
-                  decoration: const InputDecoration(
-                    hintText: '输入文字或链接发送（Enter 发送，Shift+Enter 换行）…',
-                    border: InputBorder.none,
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(vertical: 11),
+              const SizedBox(width: 8),
+              _RoundActionButton(
+                icon: Icons.content_paste_rounded,
+                tooltip: '粘贴本机剪贴板',
+                onPressed: enabled ? _pasteFromClipboard : null,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Container(
+                  constraints:
+                      const BoxConstraints(minHeight: 42, maxHeight: 110),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  decoration: BoxDecoration(
+                    color: neu.surface,
+                    borderRadius: const BorderRadius.all(Radius.circular(22)),
+                    border: Border.all(color: neu.hairlineBorder),
+                  ),
+                  child: Focus(
+                    onKeyEvent: (_, event) {
+                      if (event is KeyDownEvent &&
+                          (event.logicalKey == LogicalKeyboardKey.enter ||
+                              event.logicalKey ==
+                                  LogicalKeyboardKey.numpadEnter) &&
+                          !HardwareKeyboard.instance.isShiftPressed &&
+                          !HardwareKeyboard.instance.isControlPressed &&
+                          !HardwareKeyboard.instance.isAltPressed) {
+                        if (enabled) {
+                          unawaited(_sendText());
+                        }
+                        return KeyEventResult.handled;
+                      }
+                      return KeyEventResult.ignored;
+                    },
+                    child: TextField(
+                      controller: _inputController,
+                      enabled: enabled,
+                      minLines: 1,
+                      maxLines: 4,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => unawaited(_sendText()),
+                      decoration: const InputDecoration(
+                        hintText: '输入文字或链接发送（Enter 发送，Shift+Enter 换行）…',
+                        border: InputBorder.none,
+                        isDense: true,
+                        contentPadding: EdgeInsets.symmetric(vertical: 11),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          _RoundActionButton(
-            icon: Icons.arrow_upward_rounded,
-            tooltip: '发送',
-            primary: true,
-            onPressed: enabled ? _sendText : null,
-          ),
-        ],
+              const SizedBox(width: 8),
+              _RoundActionButton(
+                icon: Icons.arrow_upward_rounded,
+                tooltip: '发送',
+                primary: true,
+                onPressed: enabled ? _sendText : null,
+              ),
+            ],
           ),
         ],
       ),
@@ -786,8 +792,7 @@ class _MessageBubbleRow extends StatelessWidget {
                     error != null && error!.isNotEmpty
                         ? '$status · $error'
                         : status!,
-                    semanticsLabel:
-                        error == null ? status : '$status：$error',
+                    semanticsLabel: error == null ? status : '$status：$error',
                     style: Theme.of(context).textTheme.labelSmall?.copyWith(
                           color: status!.contains('失败')
                               ? neu.danger
@@ -815,6 +820,7 @@ class _MessageBubbleRow extends StatelessWidget {
 
   Widget _buildFileBubble(BuildContext context, bool incoming) {
     final neu = NeuTheme.of(context);
+    final visual = _fileVisual(item.title, neu);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
@@ -827,9 +833,9 @@ class _MessageBubbleRow extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           NeuIconBadge(
-            icon: Icons.insert_drive_file_rounded,
-            color: neu.accent,
-            backgroundColor: neu.accentSoft,
+            icon: visual.icon,
+            color: visual.color,
+            backgroundColor: visual.background,
             size: 40,
             iconSize: 20,
           ),
@@ -864,17 +870,42 @@ class _MessageBubbleRow extends StatelessWidget {
   }
 
   Widget _buildTextBubble(BuildContext context, bool incoming) {
-    final neu = NeuTheme.of(context);
     final text = (item.content != null && item.content!.isNotEmpty)
         ? item.content!
         : item.title;
+    return _HoverCopyBubble(text: text, incoming: incoming);
+  }
+}
 
-    return Container(
+/// 文本气泡：桌面端悬停浮现复制按钮，移动端保持常驻复制入口。
+class _HoverCopyBubble extends StatefulWidget {
+  const _HoverCopyBubble({required this.text, required this.incoming});
+
+  final String text;
+  final bool incoming;
+
+  @override
+  State<_HoverCopyBubble> createState() => _HoverCopyBubbleState();
+}
+
+class _HoverCopyBubbleState extends State<_HoverCopyBubble> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    final isDesktop =
+        MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
+    final reduced = NeuMotion.isReduced(context);
+    final duration = reduced ? Duration.zero : NeuMotion.resolveState(context);
+    final showCopy = !isDesktop || _hovered;
+
+    final bubble = Container(
       padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
       decoration: BoxDecoration(
-        color: incoming ? neu.surface : neu.accent,
+        color: widget.incoming ? neu.surface : neu.accent,
         borderRadius: const BorderRadius.all(Radius.circular(18)),
-        border: incoming ? Border.all(color: neu.hairlineBorder) : null,
+        border: widget.incoming ? Border.all(color: neu.hairlineBorder) : null,
         boxShadow: neu.controlShadows,
       ),
       child: Row(
@@ -883,29 +914,43 @@ class _MessageBubbleRow extends StatelessWidget {
         children: <Widget>[
           Flexible(
             child: SelectableText(
-              text,
+              widget.text,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: incoming ? neu.textPrimary : neu.onAccent,
+                    color: widget.incoming ? neu.textPrimary : neu.onAccent,
                     height: 1.4,
                   ),
             ),
           ),
           const SizedBox(width: 6),
-          Tooltip(
-            message: '复制消息',
-            child: InkWell(
-              borderRadius: const BorderRadius.all(Radius.circular(8)),
-              onTap: () {
-                Clipboard.setData(ClipboardData(text: text));
-                NeuToast.success(context, '已复制到剪贴板');
-              },
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  Icons.copy_rounded,
-                  size: 14,
-                  color: (incoming ? neu.textSecondary : neu.onAccent)
-                      .withValues(alpha: 0.78),
+          AnimatedSlide(
+            offset: !reduced && !showCopy ? const Offset(0.18, 0) : Offset.zero,
+            duration: duration,
+            curve: NeuMotion.resolveStateCurve(context),
+            child: AnimatedOpacity(
+              opacity: showCopy ? 1 : 0,
+              duration: duration,
+              curve: NeuMotion.resolveStateCurve(context),
+              child: IgnorePointer(
+                ignoring: !showCopy,
+                child: Tooltip(
+                  message: '复制消息',
+                  child: InkWell(
+                    borderRadius: const BorderRadius.all(Radius.circular(8)),
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: widget.text));
+                      NeuToast.success(context, '已复制到剪贴板');
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(5),
+                      child: Icon(
+                        Icons.copy_rounded,
+                        size: 14,
+                        color:
+                            (widget.incoming ? neu.textSecondary : neu.onAccent)
+                                .withValues(alpha: 0.78),
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -913,7 +958,107 @@ class _MessageBubbleRow extends StatelessWidget {
         ],
       ),
     );
+
+    if (!isDesktop) return bubble;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: bubble,
+    );
   }
+}
+
+({IconData icon, Color color, Color background}) _fileVisual(
+  String title,
+  NeuTheme neu,
+) {
+  final normalized = title.replaceAll('\\', '/');
+  final name = normalized.split('/').last;
+  final dot = name.lastIndexOf('.');
+  final ext = dot >= 0 ? name.substring(dot + 1).toLowerCase() : '';
+
+  if (const <String>{
+    'jpg',
+    'jpeg',
+    'png',
+    'gif',
+    'webp',
+    'bmp',
+    'svg',
+    'heic',
+  }.contains(ext)) {
+    return (
+      icon: Icons.image_rounded,
+      color: neu.accent,
+      background: neu.accentSoft,
+    );
+  }
+  if (const <String>{
+    'mp4',
+    'mov',
+    'mkv',
+    'avi',
+    'webm',
+  }.contains(ext)) {
+    return (
+      icon: Icons.movie_rounded,
+      color: neu.healthyAlt,
+      background: neu.healthySoft,
+    );
+  }
+  if (const <String>{
+    'mp3',
+    'wav',
+    'flac',
+    'aac',
+    'ogg',
+    'm4a',
+  }.contains(ext)) {
+    return (
+      icon: Icons.audiotrack_rounded,
+      color: neu.healthyAlt,
+      background: neu.healthySoft,
+    );
+  }
+  if (const <String>{
+    'pdf',
+    'doc',
+    'docx',
+    'txt',
+    'md',
+    'rtf',
+    'xls',
+    'xlsx',
+    'ppt',
+    'pptx',
+    'csv',
+  }.contains(ext)) {
+    return (
+      icon: Icons.description_rounded,
+      color: neu.warning,
+      background: neu.folderGoldSoft,
+    );
+  }
+  if (const <String>{
+    'zip',
+    'rar',
+    '7z',
+    'tar',
+    'gz',
+    'bz2',
+    'xz',
+  }.contains(ext)) {
+    return (
+      icon: Icons.folder_zip_rounded,
+      color: neu.chartIndigo,
+      background: neu.chartIndigoSoft,
+    );
+  }
+  return (
+    icon: Icons.insert_drive_file_rounded,
+    color: neu.textSecondary,
+    background: neu.insetSurface,
+  );
 }
 
 class _RoundActionButton extends StatelessWidget {

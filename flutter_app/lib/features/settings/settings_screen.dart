@@ -1079,10 +1079,9 @@ class _SettingsScreenState extends State<SettingsScreen>
       padding: EdgeInsets.fromLTRB(6, topPadding, 6, 8),
       child: Text(
         title,
-        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+        style: Theme.of(context).textTheme.titleSmall?.copyWith(
               color: neu.isDark ? neu.textPrimary : neu.accent,
               fontWeight: FontWeight.w700,
-              fontSize: 13.5,
             ),
       ),
     );
@@ -1599,6 +1598,16 @@ class _SkinMarketCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
+    final palette = skin.paletteFor(neu.brightness);
+    final previewRadius = NeuRadius.concentric(
+      NeuRadius.control,
+      NeuSpace.xs,
+    );
+    final chipRadius = NeuRadius.concentric(
+      NeuRadius.control,
+      NeuSpace.sm,
+      min: NeuSpace.xs,
+    );
     return Semantics(
       button: true,
       selected: selected,
@@ -1611,7 +1620,7 @@ class _SkinMarketCard extends StatelessWidget {
           duration: NeuMotion.resolveState(context),
           curve: NeuMotion.resolveStateCurve(context),
           width: 132,
-          padding: const EdgeInsets.all(10),
+          padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
             color: selected ? neu.accentSoft : neu.surface,
             borderRadius:
@@ -1624,27 +1633,93 @@ class _SkinMarketCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Row(
+              Stack(
                 children: <Widget>[
-                  for (final swatch in skin.swatches) ...<Widget>[
-                    Container(
-                      width: 24,
-                      height: 24,
-                      decoration: BoxDecoration(
-                        color: swatch,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: neu.hairlineBorder),
+                  Container(
+                    height: 44,
+                    clipBehavior: Clip.antiAlias,
+                    decoration: BoxDecoration(
+                      color: palette.canvas,
+                      borderRadius: BorderRadius.circular(previewRadius),
+                      border: Border.all(color: palette.hairlineBorder),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Container(width: 18, color: palette.chromeSurface),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.all(NeuSpace.xs),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                Container(
+                                  height: 9,
+                                  decoration: BoxDecoration(
+                                    color: palette.surface,
+                                    borderRadius:
+                                        BorderRadius.circular(chipRadius),
+                                    border: Border.all(
+                                      color: palette.hairlineBorder,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: NeuSpace.xs),
+                                Row(
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: Container(
+                                        height: 11,
+                                        decoration: BoxDecoration(
+                                          color: palette.surface,
+                                          borderRadius:
+                                              BorderRadius.circular(chipRadius),
+                                          border: Border.all(
+                                            color: palette.hairlineBorder,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: NeuSpace.xs),
+                                    Container(
+                                      width: 14,
+                                      height: 11,
+                                      decoration: BoxDecoration(
+                                        color: palette.accent,
+                                        borderRadius: BorderRadius.circular(
+                                          chipRadius,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (selected)
+                    Positioned(
+                      top: NeuSpace.xs,
+                      right: NeuSpace.xs,
+                      child: Container(
+                        padding: const EdgeInsets.all(1),
+                        decoration: BoxDecoration(
+                          color: palette.surface.withValues(alpha: 0.9),
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.check_circle_rounded,
+                          size: 14,
+                          color: neu.accent,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 4),
-                  ],
-                  const Spacer(),
-                  if (selected)
-                    Icon(Icons.check_circle_rounded,
-                        size: 18, color: neu.accent),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: NeuSpace.xs),
               Text(
                 skin.name,
                 maxLines: 1,

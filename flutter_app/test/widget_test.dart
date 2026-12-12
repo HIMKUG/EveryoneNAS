@@ -1123,11 +1123,17 @@ void main() {
     await tester.tap(find.text('更换皮肤'));
     await tester.pumpAndSettle();
 
-    final listScroll = find.descendant(
-      of: find.byType(NeuDialog),
-      matching: find.byType(SingleChildScrollView),
-    ).last;
+    final listScroll = find
+        .descendant(
+          of: find.byType(NeuDialog),
+          matching: find.byType(SingleChildScrollView),
+        )
+        .last;
     await tester.drag(listScroll, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    // Preview thumbnails make each skin card taller; bring the target into
+    // view before recording the offset under test.
+    await tester.ensureVisible(find.text('嫩菊'));
     await tester.pumpAndSettle();
     final scrollable = tester.state<ScrollableState>(
       find.descendant(of: listScroll, matching: find.byType(Scrollable)),
@@ -1144,11 +1150,15 @@ void main() {
     expect(scrollableAfter.position.pixels, equals(beforeOffset));
 
     // Verify ThemeRevealHost animates on subsequent switches too.
+    await tester.ensureVisible(find.text('鹅黄'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('鹅黄'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     final revealPainters = find.byWidgetPredicate(
-      (w) => w is CustomPaint && w.painter.runtimeType.toString() == '_ThemeRevealPainter',
+      (w) =>
+          w is CustomPaint &&
+          w.painter.runtimeType.toString() == '_ThemeRevealPainter',
     );
     expect(revealPainters, findsOneWidget);
     await tester.pumpAndSettle();
@@ -1169,6 +1179,33 @@ void main() {
             reason: 'textSecondary $label');
       }
     }
+  });
+
+  test('default light palette status colors and Chinese typography meet craft floor', () {
+    expect(
+      contrastRatio(defaultLightPalette.textSecondary, defaultLightPalette.canvas),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.healthy, defaultLightPalette.surface),
+      greaterThanOrEqualTo(3.0),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.healthyAlt, defaultLightPalette.healthySoft),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.warning, defaultLightPalette.folderGoldSoft),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.danger, defaultLightPalette.dangerSoft),
+      greaterThanOrEqualTo(4.5),
+    );
+
+    final theme = buildLanVaultTheme();
+    expect(theme.textTheme.headlineSmall?.letterSpacing, equals(0));
+    expect(theme.textTheme.titleMedium?.letterSpacing, equals(0));
   });
 
   testWidgets('slide viewport settles on the latest rapid selection',
@@ -1443,7 +1480,6 @@ void main() {
     }
     expect(tester.takeException(), isNull);
   });
-
 }
 
 class _ThrowingPairRejectFfi extends _FakeLanVaultFfi {

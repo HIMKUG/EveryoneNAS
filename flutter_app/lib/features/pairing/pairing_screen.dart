@@ -555,7 +555,6 @@ class _PairingScreenState extends State<PairingScreen> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
     final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
     final discoveredList = _discovered.values.toList(growable: false);
 
@@ -592,44 +591,26 @@ class _PairingScreenState extends State<PairingScreen> with WidgetsBindingObserv
 
         return SingleChildScrollView(
           padding: EdgeInsets.all(isWide ? NeuSpace.lg : NeuSpace.md),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: <Widget>[
-                  if (isWide)
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text('设备', style: textTheme.headlineSmall),
-                          const SizedBox(height: 4),
-                          Text(
-                            '管理已配对的设备、局域网发现与设备组',
-                            style: textTheme.bodySmall,
-                          ),
-                        ],
-                      ),
-                    )
-                  else
-                    Expanded(
-                      child: Text(
-                        '管理已配对设备与设备组',
-                        style: textTheme.bodySmall,
-                      ),
+          child: NeuPageContainer(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                NeuPageHeader(
+                  title: isWide ? '设备' : null,
+                  subtitle: isWide
+                      ? '管理已配对的设备、局域网发现与设备组'
+                      : '管理已配对设备与设备组',
+                  actions: <Widget>[
+                    NeuButton(
+                      label: '配对新设备',
+                      icon: Icons.add_rounded,
+                      tone: NeuButtonTone.primary,
+                      semanticLabel: '配对新设备',
+                      onPressed: () => _openPairDialog(),
                     ),
-                  const SizedBox(width: NeuSpace.sm),
-                  NeuButton(
-                    label: '配对新设备',
-                    icon: Icons.add_rounded,
-                    tone: NeuButtonTone.primary,
-                    semanticLabel: '配对新设备',
-                    onPressed: () => _openPairDialog(),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
+                  ],
+                ),
+                const SizedBox(height: 18),
               if (isWide)
                 Row(
                   children: <Widget>[
@@ -664,6 +645,7 @@ class _PairingScreenState extends State<PairingScreen> with WidgetsBindingObserv
               const SizedBox(height: NeuSpace.lg),
               _buildDeviceGroupsSection(context, pairedPeers, isWide),
             ],
+            ),
           ),
         );
       },
@@ -961,12 +943,7 @@ class _PairingScreenState extends State<PairingScreen> with WidgetsBindingObserv
     final textTheme = Theme.of(context).textTheme;
     final neu = NeuTheme.of(context);
     if (_loadingPaired && peers.isEmpty) {
-      return NeuCard(
-        padding: const EdgeInsets.all(24),
-        child: Center(
-          child: Text('正在加载已配对设备…', style: textTheme.bodySmall),
-        ),
-      );
+      return const NeuSkeletonCard(rows: 3);
     }
     if (peers.isEmpty) {
       return const NeuEmptyState(
@@ -1016,9 +993,7 @@ class _PairingScreenState extends State<PairingScreen> with WidgetsBindingObserv
                                     : peer.deviceName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: textTheme.titleSmall?.copyWith(
-                                  fontSize: 15,
-                                ),
+                                style: textTheme.titleMedium,
                               ),
                               const SizedBox(height: 2),
                               Text(

@@ -132,9 +132,8 @@ class _VaultScreenState extends State<VaultScreen> {
               actions: <Widget>[
                 NeuButton(
                   label: '取消',
-                  onPressed: submitting
-                      ? null
-                      : () => Navigator.of(dialogCtx).pop(),
+                  onPressed:
+                      submitting ? null : () => Navigator.of(dialogCtx).pop(),
                 ),
                 NeuButton(
                   label: '创建存储池',
@@ -205,7 +204,8 @@ class _VaultScreenState extends State<VaultScreen> {
                               poolMode: poolMode,
                               quotaGb: quotaGb,
                               e2eeEnabled: true,
-                              extraMountPath: needsExtraVolume ? extraPath : null,
+                              extraMountPath:
+                                  needsExtraVolume ? extraPath : null,
                             );
                             if (dialogCtx.mounted) {
                               Navigator.of(dialogCtx).pop();
@@ -215,7 +215,9 @@ class _VaultScreenState extends State<VaultScreen> {
                               await _refreshVaults(silent: true);
                             }
                           } catch (err) {
-                            if (dialogCtx.mounted) setDialogState(() => submitting = false);
+                            if (dialogCtx.mounted) {
+                              setDialogState(() => submitting = false);
+                            }
                             if (mounted) {
                               NeuToast.error(
                                 this.context,
@@ -259,7 +261,9 @@ class _VaultScreenState extends State<VaultScreen> {
                           final picked = await widget.bridge.pickDirectory(
                             description: '选择存储池目录',
                           );
-                          if (dialogCtx.mounted && picked != null && picked.isNotEmpty) {
+                          if (dialogCtx.mounted &&
+                              picked != null &&
+                              picked.isNotEmpty) {
                             pathController.text = picked;
                           }
                         },
@@ -317,7 +321,9 @@ class _VaultScreenState extends State<VaultScreen> {
                                     ? '选择要追加到存储池的磁盘目录'
                                     : '选择镜像盘目录',
                               );
-                              if (dialogCtx.mounted && picked != null && picked.isNotEmpty) {
+                              if (dialogCtx.mounted &&
+                                  picked != null &&
+                                  picked.isNotEmpty) {
                                 extraPathController.text = picked;
                               }
                             },
@@ -345,8 +351,7 @@ class _VaultScreenState extends State<VaultScreen> {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
-    final isWide =
-        MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
+    final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
 
     return ValueListenableBuilder<bool>(
       valueListenable: widget.bridge.serverRunningNotifier,
@@ -359,9 +364,10 @@ class _VaultScreenState extends State<VaultScreen> {
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: EdgeInsets.all(isWide ? NeuSpace.lg : NeuSpace.md),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
+            child: NeuPageContainer(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
                 Row(
                   children: <Widget>[
                     if (isWide)
@@ -463,10 +469,7 @@ class _VaultScreenState extends State<VaultScreen> {
                 ],
                 const SizedBox(height: NeuSpace.md),
                 if (_loading && _vaults.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 48),
-                    child: Center(child: CircularProgressIndicator()),
-                  )
+                  const NeuSkeletonCard(rows: 3)
                 else if (_loadError != null && _vaults.isEmpty)
                   NeuEmptyState(
                     icon: Icons.cloud_off_rounded,
@@ -529,10 +532,13 @@ class _VaultScreenState extends State<VaultScreen> {
                           spacing: NeuSpace.md,
                           runSpacing: NeuSpace.md,
                           children: <Widget>[
-                            for (final vault in _vaults)
+                            for (var i = 0; i < _vaults.length; i++)
                               SizedBox(
                                 width: cardWidth,
-                                child: _VaultPoolCard(vault: vault),
+                                child: NeuStaggeredFadeIn(
+                                  index: i,
+                                  child: _VaultPoolCard(vault: _vaults[i]),
+                                ),
                               ),
                           ],
                         );
@@ -542,14 +548,18 @@ class _VaultScreenState extends State<VaultScreen> {
                     Column(
                       children: <Widget>[
                         for (var i = 0; i < _vaults.length; i++) ...<Widget>[
-                          _VaultPoolCard(vault: _vaults[i]),
+                          NeuStaggeredFadeIn(
+                            index: i,
+                            child: _VaultPoolCard(vault: _vaults[i]),
+                          ),
                           if (i < _vaults.length - 1)
                             const SizedBox(height: NeuSpace.md),
                         ],
                       ],
                     ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         );
@@ -724,9 +734,8 @@ class _VaultPoolCard extends StatelessWidget {
     final ratio = vault.quotaBytes > 0
         ? (vault.usedBytes / vault.quotaBytes).clamp(0.0, 1.0)
         : 0.0;
-    final mountPath = vault.volumes.isNotEmpty
-        ? vault.volumes.first.mountPath
-        : '默认存储路径';
+    final mountPath =
+        vault.volumes.isNotEmpty ? vault.volumes.first.mountPath : '默认存储路径';
     final onlineCount = vault.volumes.where((v) => v.isOnline).length;
     final allOnline =
         vault.volumes.isEmpty || onlineCount == vault.volumes.length;

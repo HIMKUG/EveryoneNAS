@@ -797,50 +797,52 @@ class _BackupScreenState extends State<BackupScreen> {
             isWide ? NeuSpace.lg : NeuSpace.md,
             NeuSpace.sm,
           ),
-          child: Row(
-            children: <Widget>[
-              if (isWide) ...<Widget>[
-                Text(
-                  '备份',
-                  style: Theme.of(context)
-                      .textTheme
-                      .headlineSmall
-                      ?.copyWith(fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(width: 20),
+          child: NeuPageContainer(
+            child: Row(
+              children: <Widget>[
+                if (isWide) ...<Widget>[
+                  Text(
+                    '备份',
+                    style: Theme.of(context)
+                        .textTheme
+                        .headlineSmall
+                        ?.copyWith(fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(width: 20),
+                ],
+                isWide
+                    ? SizedBox(
+                        width: 240,
+                        child: NeuSegmentedControl<int>(
+                          semanticLabel: '备份视角切换',
+                          value: _subTab,
+                          onChanged: (v) {
+                            setState(() => _subTab = v);
+                            widget.subTabNotifier?.value = v;
+                          },
+                          segments: const <NeuSegment<int>>[
+                            NeuSegment<int>(value: 0, label: '备份任务'),
+                            NeuSegment<int>(value: 1, label: '历史版本'),
+                          ],
+                        ),
+                      )
+                    : Expanded(
+                        child: NeuSegmentedControl<int>(
+                          semanticLabel: '备份视角切换',
+                          value: _subTab,
+                          onChanged: (v) {
+                            setState(() => _subTab = v);
+                            widget.subTabNotifier?.value = v;
+                          },
+                          segments: const <NeuSegment<int>>[
+                            NeuSegment<int>(value: 0, label: '备份任务'),
+                            NeuSegment<int>(value: 1, label: '历史版本'),
+                          ],
+                        ),
+                      ),
+                if (isWide) const Spacer(),
               ],
-              isWide
-                  ? SizedBox(
-                      width: 240,
-                      child: NeuSegmentedControl<int>(
-                        semanticLabel: '备份视角切换',
-                        value: _subTab,
-                        onChanged: (v) {
-                          setState(() => _subTab = v);
-                          widget.subTabNotifier?.value = v;
-                        },
-                        segments: const <NeuSegment<int>>[
-                          NeuSegment<int>(value: 0, label: '备份任务'),
-                          NeuSegment<int>(value: 1, label: '历史版本'),
-                        ],
-                      ),
-                    )
-                  : Expanded(
-                      child: NeuSegmentedControl<int>(
-                        semanticLabel: '备份视角切换',
-                        value: _subTab,
-                        onChanged: (v) {
-                          setState(() => _subTab = v);
-                          widget.subTabNotifier?.value = v;
-                        },
-                        segments: const <NeuSegment<int>>[
-                          NeuSegment<int>(value: 0, label: '备份任务'),
-                          NeuSegment<int>(value: 1, label: '历史版本'),
-                        ],
-                      ),
-                    ),
-              if (isWide) const Spacer(),
-            ],
+            ),
           ),
         ),
         Expanded(
@@ -850,7 +852,7 @@ class _BackupScreenState extends State<BackupScreen> {
             keepAlive: true,
             children: <Widget>[
               _buildTasksTab(context, isWide),
-              SnapshotsScreen(bridge: widget.bridge),
+              SnapshotsScreen(bridge: widget.bridge, embedded: true),
             ],
           ),
         ),
@@ -861,7 +863,7 @@ class _BackupScreenState extends State<BackupScreen> {
   Widget _buildTasksTab(BuildContext context, bool isWide) {
     final textTheme = Theme.of(context).textTheme;
 
-    final list = ListView(
+    final list = SingleChildScrollView(
       controller: _scrollController,
       padding: EdgeInsets.fromLTRB(
         isWide ? NeuSpace.lg : NeuSpace.md,
@@ -869,7 +871,10 @@ class _BackupScreenState extends State<BackupScreen> {
         isWide ? NeuSpace.lg : NeuSpace.md,
         isWide ? NeuSpace.lg : 104,
       ),
-      children: <Widget>[
+      child: NeuPageContainer(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
         if (isWide) ...<Widget>[
           Row(
             children: <Widget>[
@@ -951,7 +956,9 @@ class _BackupScreenState extends State<BackupScreen> {
         _buildGroupRulesSection(context, isWide),
         const SizedBox(height: NeuSpace.md),
         _buildStorageConfigCard(context, isWide),
-      ],
+          ],
+        ),
+      ),
     );
     if (isWide) return list;
     return Stack(
@@ -1050,10 +1057,7 @@ class _BackupScreenState extends State<BackupScreen> {
             ),
             const SizedBox(height: 14),
             if (_loading && !_hasLoadedOnce && _groupRules.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text('正在加载设备组规则…', style: textTheme.bodySmall),
-              )
+              const NeuSkeletonCard(rows: 2, compact: true)
             else if (_loadFailed && _groupRules.isEmpty)
               NeuEmptyState(
                 icon: Icons.cloud_off_rounded,
@@ -1413,10 +1417,7 @@ class _BackupScreenState extends State<BackupScreen> {
           ),
           const SizedBox(height: 14),
           if (_loading && !_hasLoadedOnce)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Text('正在加载备份任务…', style: textTheme.bodySmall),
-            )
+            const NeuSkeletonCard(rows: 2, compact: true)
           else if (_loadFailed && _folders.isEmpty)
             NeuEmptyState(
               icon: Icons.cloud_off_rounded,
@@ -1466,9 +1467,7 @@ class _BackupScreenState extends State<BackupScreen> {
                                 displayName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: textTheme.titleSmall?.copyWith(
-                                  fontSize: 15,
-                                ),
+                                style: textTheme.titleMedium,
                               ),
                               const SizedBox(height: 2),
                               Text(
