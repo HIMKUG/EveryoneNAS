@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/window_chrome.dart';
+import '../widgets/windows_title_bar.dart';
 import 'neu_theme.dart';
 
 enum NeuToastTone { info, success, warning, error }
@@ -222,8 +224,12 @@ class _NeuToastOverlayState extends State<_NeuToastOverlay>
       );
     }
 
+    final topOffset = WindowChrome.isSupported
+        ? WindowsTitleBar.height + 12
+        : 20.0;
+
     return Positioned(
-      top: isWide ? 20 : null,
+      top: isWide ? topOffset : null,
       right: isWide ? 24 : 16,
       left: isWide ? null : 16,
       bottom: isWide ? null : 84,

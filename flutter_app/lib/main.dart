@@ -164,6 +164,10 @@ class _LanVaultAppState extends State<LanVaultApp> {
               debugShowCheckedModeBanner: false,
               theme: theme,
               themeMode: ThemeMode.light,
+              // Theme switches are painted atomically. Letting MaterialApp
+              // lerp light <-> dark produced a visible grey midpoint frame on
+              // Windows; ThemeRevealHost now supplies the whole transition.
+              themeAnimationDuration: Duration.zero,
               home: LanVaultShell(bridge: widget.bridge),
             ),
           ),
@@ -202,6 +206,7 @@ class _LanVaultAppState extends State<LanVaultApp> {
 /// - 历史版本与完整性校验收口进“备份”页内二级视角。
 enum _ShellTab {
   dashboard,
+  devices,
   backup,
   storage,
   transfer,
@@ -240,6 +245,12 @@ class _LanVaultShellState extends State<LanVaultShell> {
       selectedIcon: Icons.home_rounded,
     ),
     _NavItem(
+      tab: _ShellTab.devices,
+      label: '设备',
+      icon: Icons.devices_outlined,
+      selectedIcon: Icons.devices_rounded,
+    ),
+    _NavItem(
       tab: _ShellTab.backup,
       label: '备份',
       icon: Icons.cloud_sync_outlined,
@@ -271,57 +282,16 @@ class _LanVaultShellState extends State<LanVaultShell> {
 
   final GlobalKey _pagesStackKey = GlobalKey();
   final ValueNotifier<int> _backupSubTabNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _composerVisibleNotifier =
+      ValueNotifier<bool>(true);
   late List<Widget> _pages;
   _ShellTab _selectedTab = _ShellTab.dashboard;
+  _ShellTab _lastNonSettingsTab = _ShellTab.dashboard;
   String? _activePairDialogRequestId;
   final Set<String> _handledPairRequestIds = <String>{};
 
   void _openDeviceManager() {
-    Navigator.of(context).push(
-      NeuSlidePageRoute<void>(
-        builder: (routeCtx) => Scaffold(
-          backgroundColor: NeuTheme.of(context).canvas,
-          appBar: WindowChrome.isSupported
-              ? null
-              : AppBar(
-                  backgroundColor: NeuTheme.of(context).canvas,
-                  surfaceTintColor: Colors.transparent,
-                  elevation: 0,
-                  title: const Text('设备管理'),
-                  leading: IconButton(
-                    tooltip: '返回',
-                    icon: const Icon(Icons.arrow_back_rounded),
-                    onPressed: () => Navigator.of(routeCtx).pop(),
-                  ),
-                ),
-          body: WindowChrome.isSupported
-              ? Column(
-                  children: <Widget>[
-                    const WindowsTitleBar(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                      child: Row(
-                        children: <Widget>[
-                          NeuButton(
-                            label: '返回',
-                            icon: Icons.arrow_back_rounded,
-                            onPressed: () => Navigator.of(routeCtx).pop(),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            '设备管理',
-                            style: Theme.of(routeCtx).textTheme.titleLarge,
-                          ),
-                        ],
-                      ),
-                    ),
-                    Expanded(child: PairingScreen(bridge: widget.bridge)),
-                  ],
-                )
-              : PairingScreen(bridge: widget.bridge),
-        ),
-      ),
-    );
+    _selectTab(_ShellTab.devices);
   }
 
   List<Widget> _buildPages(LanVaultBridge bridge) {
@@ -330,26 +300,49 @@ class _LanVaultShellState extends State<LanVaultShell> {
         bridge: bridge,
         onOpenSnapshots: () {
           _backupSubTabNotifier.value = 1;
-          setState(() => _selectedTab = _ShellTab.backup);
+          _selectTab(_ShellTab.backup);
         },
-        onOpenVault: () => setState(() => _selectedTab = _ShellTab.storage),
+        onOpenVault: () => _selectTab(_ShellTab.storage),
         onOpenPairing: _openDeviceManager,
-        onOpenSettings: () => setState(() => _selectedTab = _ShellTab.settings),
+        onOpenSettings: _openSettings,
       ),
+      PairingScreen(bridge: bridge),
       BackupScreen(
         bridge: bridge,
         subTabNotifier: _backupSubTabNotifier,
       ),
       VaultScreen(
         bridge: bridge,
-        onOpenSettings: () => setState(() => _selectedTab = _ShellTab.settings),
+        onOpenSettings: _openSettings,
       ),
       ClipboardScreen(
         bridge: bridge,
         onOpenDeviceManager: _openDeviceManager,
+        composerVisible: _composerVisibleNotifier,
       ),
       SettingsScreen(bridge: bridge),
     ];
+  }
+
+  void _openSettings() {
+    _selectTab(_ShellTab.settings);
+  }
+
+  void _selectTab(_ShellTab tab) {
+    if (_selectedTab != _ShellTab.settings) {
+      _lastNonSettingsTab = _selectedTab;
+    }
+    if (_selectedTab == tab) return;
+    setState(() => _selectedTab = tab);
+    _composerVisibleNotifier.value = tab != _ShellTab.settings;
+  }
+
+  void _toggleMobileSettings() {
+    _selectTab(
+      _selectedTab == _ShellTab.settings
+          ? _lastNonSettingsTab
+          : _ShellTab.settings,
+    );
   }
 
   @override
@@ -378,6 +371,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
     widget.bridge.pendingPairRequestsNotifier
         .removeListener(_onPendingPairRequests);
     _backupSubTabNotifier.dispose();
+    _composerVisibleNotifier.dispose();
     super.dispose();
   }
 
@@ -591,6 +585,16 @@ class _LanVaultShellState extends State<LanVaultShell> {
     );
   }
 
+  Widget _buildPageStack() {
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        const _AmbientGlowBackdrop(),
+        _buildAnimatedPageContent(),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
@@ -605,10 +609,12 @@ class _LanVaultShellState extends State<LanVaultShell> {
                 destinations: _desktopDestinations,
                 selectedTab: _selectedTab,
                 showBrandHeader: !hasCustomChrome,
-                onSelected: (tab) => setState(() => _selectedTab = tab),
+                onSelected: _selectTab,
                 onOpenDeviceManager: _openDeviceManager,
               ),
-              Expanded(child: _buildAnimatedPageContent()),
+              Expanded(
+                child: _buildPageStack(),
+              ),
             ],
           )
         : Column(
@@ -623,15 +629,11 @@ class _LanVaultShellState extends State<LanVaultShell> {
                         compact: true,
                         onOpenDeviceManager: _openDeviceManager,
                       ),
-                onToggleSettings: () {
-                  setState(() {
-                    _selectedTab = _selectedTab == _ShellTab.settings
-                        ? _ShellTab.dashboard
-                        : _ShellTab.settings;
-                  });
-                },
+                onToggleSettings: _toggleMobileSettings,
               ),
-              Expanded(child: _buildAnimatedPageContent()),
+              Expanded(
+                child: _buildPageStack(),
+              ),
             ],
           );
 
@@ -657,8 +659,65 @@ class _LanVaultShellState extends State<LanVaultShell> {
           : _MobileNavBar(
               destinations: _mobileDestinations,
               selectedTab: _selectedTab,
-              onSelected: (tab) => setState(() => _selectedTab = tab),
+              onSelected: _selectTab,
             ),
+    );
+  }
+}
+
+/// 主内容区底层的极轻环境光晕，用静态径向渐变建立空间层次。
+class _AmbientGlowBackdrop extends StatelessWidget {
+  const _AmbientGlowBackdrop();
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    final accentAlpha = neu.isDark ? 0.08 : 0.055;
+    final skyAlpha = neu.isDark ? 0.07 : 0.045;
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: ClipRect(
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Positioned(
+                top: -180,
+                right: -140,
+                width: 560,
+                height: 560,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: <Color>[
+                        neu.accent.withValues(alpha: accentAlpha),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                bottom: -220,
+                left: -160,
+                width: 620,
+                height: 620,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: <Color>[
+                        neu.chartSky.withValues(alpha: skyAlpha),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -679,25 +738,31 @@ class _MobileTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
+    final compact = MediaQuery.sizeOf(context).width < 390;
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 10, 16, 6),
+      padding: EdgeInsets.fromLTRB(
+        compact ? 14 : 20,
+        compact ? 8 : 10,
+        compact ? 10 : 16,
+        compact ? 4 : 6,
+      ),
       color: neu.canvas,
       child: Row(
         children: <Widget>[
           Text(
             title,
             style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontSize: 23,
+                  fontSize: compact ? 20 : 23,
                   fontWeight: FontWeight.w800,
                 ),
           ),
-          const SizedBox(width: 10),
+          SizedBox(width: compact ? 6 : 10),
           Expanded(
             child: devicePill != null
                 ? Center(child: devicePill!)
                 : const SizedBox.shrink(),
           ),
-          const SizedBox(width: 10),
+          SizedBox(width: compact ? 6 : 10),
           Semantics(
             button: true,
             label: neu.isDark ? '切换日间模式' : '切换夜间模式',
@@ -727,10 +792,10 @@ class _MobileTopBar extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(width: 8),
+          SizedBox(width: compact ? 6 : 8),
           Semantics(
             button: true,
-            label: inSettings ? '返回总览' : '打开设置',
+            label: inSettings ? '返回' : '打开设置',
             child: InkWell(
               onTap: onToggleSettings,
               borderRadius:
@@ -749,7 +814,9 @@ class _MobileTopBar extends StatelessWidget {
                   boxShadow: neu.controlShadows,
                 ),
                 child: Icon(
-                  inSettings ? Icons.close_rounded : Icons.settings_outlined,
+                  inSettings
+                      ? Icons.arrow_back_rounded
+                      : Icons.settings_outlined,
                   size: 20,
                   color: inSettings ? neu.accent : neu.textPrimary,
                 ),
@@ -782,6 +849,13 @@ class _DesktopNavRail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
+    final primaryDestinations = destinations
+        .where((item) => item.tab != _ShellTab.settings)
+        .toList(growable: false);
+    final settingsIdx =
+        destinations.indexWhere((item) => item.tab == _ShellTab.settings);
+    final settingsDestination =
+        settingsIdx >= 0 ? destinations[settingsIdx] : null;
     return Container(
       width: 212,
       padding: const EdgeInsets.fromLTRB(14, 18, 14, 16),
@@ -813,40 +887,50 @@ class _DesktopNavRail extends StatelessWidget {
             builder: (context) {
               const itemHeight = 44.0;
               const gap = 6.0;
-              final selectedIdx = destinations
-                  .indexWhere((d) => d.tab == selectedTab)
-                  .clamp(0, destinations.length - 1);
+              final selectedIdx =
+                  primaryDestinations.indexWhere((d) => d.tab == selectedTab);
+              final hasPrimarySelection = selectedIdx >= 0;
               return Stack(
+                clipBehavior: Clip.hardEdge,
                 children: <Widget>[
                   AnimatedPositioned(
                     duration: NeuMotion.resolveState(context),
                     curve: NeuMotion.resolveStateCurve(context),
-                    top: selectedIdx * (itemHeight + gap),
+                    top: hasPrimarySelection
+                        ? selectedIdx * (itemHeight + gap)
+                        : -(itemHeight + gap),
                     left: 0,
                     right: 0,
                     height: itemHeight,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: neu.primaryGradient,
-                        borderRadius:
-                            const BorderRadius.all(Radius.circular(12)),
-                        boxShadow: neu.primaryButtonShadows,
+                    child: AnimatedOpacity(
+                      opacity: hasPrimarySelection ? 1 : 0,
+                      duration: NeuMotion.resolveState(context),
+                      curve: NeuMotion.resolveStateCurve(context),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: neu.primaryGradient,
+                          borderRadius:
+                              const BorderRadius.all(Radius.circular(12)),
+                          boxShadow: neu.primaryButtonShadows,
+                        ),
                       ),
                     ),
                   ),
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      for (var i = 0; i < destinations.length; i++) ...<Widget>[
+                      for (var i = 0;
+                          i < primaryDestinations.length;
+                          i++) ...<Widget>[
                         NavRailItem(
-                          label: destinations[i].label,
-                          icon: destinations[i].icon,
-                          selectedIcon: destinations[i].selectedIcon,
-                          selected: destinations[i].tab == selectedTab,
-                          onTap: () => onSelected(destinations[i].tab),
+                          label: primaryDestinations[i].label,
+                          icon: primaryDestinations[i].icon,
+                          selectedIcon: primaryDestinations[i].selectedIcon,
+                          selected: primaryDestinations[i].tab == selectedTab,
+                          onTap: () => onSelected(primaryDestinations[i].tab),
                           paintSelectedSurface: false,
                         ),
-                        if (i < destinations.length - 1)
+                        if (i < primaryDestinations.length - 1)
                           const SizedBox(height: gap),
                       ],
                     ],
@@ -856,6 +940,19 @@ class _DesktopNavRail extends StatelessWidget {
             },
           ),
           const Spacer(),
+          if (settingsDestination != null) ...<Widget>[
+            NavRailItem(
+              label: settingsDestination.label,
+              icon: settingsDestination.icon,
+              selectedIcon: settingsDestination.selectedIcon,
+              selected: settingsDestination.tab == selectedTab,
+              onTap: () => onSelected(settingsDestination.tab),
+              paintSelectedSurface: true,
+            ),
+            const SizedBox(height: NeuSpace.sm),
+            Divider(height: 1, color: neu.dividerSubtle),
+            const SizedBox(height: NeuSpace.sm),
+          ],
           ValueListenableBuilder<bool>(
             valueListenable: bridge.serverRunningNotifier,
             builder: (context, running, _) {
@@ -872,16 +969,7 @@ class _DesktopNavRail extends StatelessWidget {
                   ),
                   child: Row(
                     children: <Widget>[
-                      Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: running
-                              ? neu.healthy
-                              : neu.textSecondary.withValues(alpha: 0.4),
-                        ),
-                      ),
+                      _ServerPulseDot(running: running),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
@@ -908,6 +996,93 @@ class _DesktopNavRail extends StatelessWidget {
   }
 }
 
+/// 本地服务在线呼吸灯：8px 绿点外发光 + 克制脉冲。
+///
+/// 使用定时切换隐式动画而非常驻 Ticker，保证减弱动态效果与测试环境
+/// 都能在动画结束后及时进入静态状态。
+class _ServerPulseDot extends StatefulWidget {
+  const _ServerPulseDot({required this.running});
+
+  final bool running;
+
+  @override
+  State<_ServerPulseDot> createState() => _ServerPulseDotState();
+}
+
+class _ServerPulseDotState extends State<_ServerPulseDot> {
+  Timer? _pulseTimer;
+  bool _bright = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPulseTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ServerPulseDot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.running != widget.running) {
+      _syncPulseTimer();
+    }
+  }
+
+  void _syncPulseTimer() {
+    final shouldAnimate = widget.running && !NeuMotion.isReduced(context);
+    if (!shouldAnimate) {
+      _pulseTimer?.cancel();
+      _pulseTimer = null;
+      _bright = false;
+      return;
+    }
+    _pulseTimer ??= Timer.periodic(NeuMotion.pulsePeriod, (_) {
+      if (mounted) setState(() => _bright = !_bright);
+    });
+  }
+
+  @override
+  void dispose() {
+    _pulseTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    final reduced = NeuMotion.isReduced(context);
+    final active = widget.running && !reduced;
+    final duration = reduced ? Duration.zero : NeuMotion.pulseBlend;
+    final glowAlpha =
+        !widget.running ? 0.0 : (reduced ? 0.18 : (_bright ? 0.32 : 0.12));
+    return AnimatedScale(
+      scale: active && _bright ? 1.14 : 1.0,
+      duration: duration,
+      curve: NeuMotion.pulseCurve,
+      child: AnimatedContainer(
+        duration: duration,
+        curve: NeuMotion.pulseCurve,
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: widget.running
+              ? neu.healthy
+              : neu.textSecondary.withValues(alpha: 0.4),
+          boxShadow: widget.running
+              ? <BoxShadow>[
+                  BoxShadow(
+                    color: neu.healthy.withValues(alpha: glowAlpha),
+                    blurRadius: 10,
+                    spreadRadius: 2,
+                  ),
+                ]
+              : null,
+        ),
+      ),
+    );
+  }
+}
+
 class _MobileNavBar extends StatelessWidget {
   const _MobileNavBar({
     required this.destinations,
@@ -922,84 +1097,88 @@ class _MobileNavBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: neu.surface,
-        border: Border(
-          top: BorderSide(color: neu.hairlineBorder, width: 1),
-        ),
-        boxShadow: neu.extrudedShadows,
-      ),
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          child: Row(
-            children: <Widget>[
-              for (final item in destinations)
-                Expanded(
-                  child: RepaintBoundary(
-                    child: Semantics(
-                      button: true,
-                      selected: item.tab == selectedTab,
-                      label: item.label,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => onSelected(item.tab),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: <Widget>[
-                              AnimatedContainer(
-                                duration: NeuMotion.resolveState(context),
-                                curve: NeuMotion.resolveStateCurve(context),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16,
-                                  vertical: 5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: item.tab == selectedTab
-                                      ? neu.accentSoft
-                                      : Colors.transparent,
-                                  borderRadius: const BorderRadius.all(
-                                    Radius.circular(NeuRadius.pill),
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: Container(
+          decoration: BoxDecoration(
+            color: neu.surface.withValues(alpha: neu.isDark ? 0.84 : 0.88),
+            border: Border(
+              top: BorderSide(color: neu.hairlineBorder, width: 1),
+            ),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Row(
+                children: <Widget>[
+                  for (final item in destinations)
+                    Expanded(
+                      child: RepaintBoundary(
+                        child: Semantics(
+                          button: true,
+                          selected: item.tab == selectedTab,
+                          label: item.label,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => onSelected(item.tab),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: <Widget>[
+                                  AnimatedContainer(
+                                    duration: NeuMotion.resolveState(context),
+                                    curve: NeuMotion.resolveStateCurve(context),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                      vertical: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: item.tab == selectedTab
+                                          ? neu.accentSoft
+                                          : Colors.transparent,
+                                      borderRadius: const BorderRadius.all(
+                                        Radius.circular(NeuRadius.pill),
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      item.tab == selectedTab
+                                          ? item.selectedIcon
+                                          : item.icon,
+                                      size: 22,
+                                      color: item.tab == selectedTab
+                                          ? neu.accent
+                                          : neu.textSecondary,
+                                    ),
                                   ),
-                                ),
-                                child: Icon(
-                                  item.tab == selectedTab
-                                      ? item.selectedIcon
-                                      : item.icon,
-                                  size: 22,
-                                  color: item.tab == selectedTab
-                                      ? neu.accent
-                                      : neu.textSecondary,
-                                ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    item.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: item.tab == selectedTab
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: item.tab == selectedTab
+                                          ? neu.accent
+                                          : neu.textSecondary,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                item.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: item.tab == selectedTab
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                  color: item.tab == selectedTab
-                                      ? neu.accent
-                                      : neu.textSecondary,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-            ],
+                ],
+              ),
+            ),
           ),
         ),
       ),

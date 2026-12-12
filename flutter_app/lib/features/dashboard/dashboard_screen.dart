@@ -33,7 +33,8 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingObserver {
+class _DashboardScreenState extends State<DashboardScreen>
+    with WidgetsBindingObserver {
   SystemOverviewModel? _overview;
   List<VaultSummaryModel> _vaults = const <VaultSummaryModel>[];
   SyncProgressEvent? _lastSync;
@@ -146,8 +147,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
 
   @override
   Widget build(BuildContext context) {
-    final isWide =
-        MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
+    final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
 
     return ValueListenableBuilder<List<PairedPeerModel>>(
       valueListenable: widget.bridge.pairedPeersNotifier,
@@ -161,110 +161,111 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
           overview?.pairedPeerCount ?? 0,
           pairedPeers.length,
         );
+        final firstLoad = _loading && overview == null;
 
         return RefreshIndicator(
           onRefresh: () => _refreshAll(silent: false),
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: EdgeInsets.all(isWide ? NeuSpace.lg : NeuSpace.md),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                if (isWide) ...<Widget>[
-                  Row(
-                    children: <Widget>[
-                      Text(
-                        '总览',
-                        style: Theme.of(context)
-                            .textTheme
-                            .headlineSmall
-                            ?.copyWith(fontWeight: FontWeight.w800),
-                      ),
-                      const Spacer(),
-                      NeuButton(
-                        label: '刷新',
-                        icon: Icons.refresh_rounded,
-                        loading: _loading && overview != null,
-                        onPressed: () => _refreshAll(silent: false),
-                      ),
+            child: NeuPageContainer(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  if (isWide) ...<Widget>[
+                    NeuPageHeader(
+                      title: '总览',
+                      actions: <Widget>[
+                        NeuButton(
+                          label: '刷新',
+                          icon: Icons.refresh_rounded,
+                          loading: _loading && overview != null,
+                          onPressed: () => _refreshAll(silent: false),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: NeuSpace.md),
+                  ],
+                    if (firstLoad)
+                      _DashboardSkeleton(isWide: isWide)
+                    else ...<Widget>[
+                      if (Platform.isAndroid &&
+                          !_batteryBannerDismissed &&
+                          (overview?.serverRunning ?? false)) ...<Widget>[
+                        _buildAndroidKeepAliveTip(context),
+                        const SizedBox(height: NeuSpace.md),
+                      ],
+                      if (isWide)
+                        _buildDesktopKpiRow(
+                          context,
+                          overview: overview,
+                          onlineCount: liveOnlineCount,
+                          totalPeers: totalPeers,
+                        )
+                      else
+                        _buildMobileStatusSummary(
+                          context,
+                          overview: overview,
+                          onlineCount: liveOnlineCount,
+                          totalPeers: totalPeers,
+                        ),
+                      if (_isSyncActive(_lastSync)) ...<Widget>[
+                        const SizedBox(height: NeuSpace.md),
+                        _buildActiveSyncBanner(context, _lastSync!),
+                      ],
+                      const SizedBox(height: NeuSpace.md),
+                      if (isWide)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Expanded(
+                              flex: 5,
+                              child: _buildStorageCard(context, overview),
+                            ),
+                            const SizedBox(width: NeuSpace.md),
+                            Expanded(
+                              flex: 6,
+                              child:
+                                  _buildRecentActivityCard(context, overview),
+                            ),
+                          ],
+                        )
+                      else ...<Widget>[
+                        _buildStorageCard(context, overview),
+                        const SizedBox(height: NeuSpace.md),
+                        _buildDataHealthRow(context, overview),
+                        const SizedBox(height: NeuSpace.md),
+                        _buildRecentActivityCard(context, overview),
+                      ],
                     ],
-                  ),
-                  const SizedBox(height: NeuSpace.md),
-                ],
-                if (Platform.isAndroid &&
-                    !_batteryBannerDismissed &&
-                    (overview?.serverRunning ?? false)) ...<Widget>[
-                  _buildAndroidKeepAliveTip(context),
-                  const SizedBox(height: NeuSpace.md),
-                ],
-                if (isWide)
-                  _buildDesktopKpiRow(
-                    context,
-                    overview: overview,
-                    onlineCount: liveOnlineCount,
-                    totalPeers: totalPeers,
-                  )
-                else
-                  _buildMobileStatusSummary(
-                    context,
-                    overview: overview,
-                    onlineCount: liveOnlineCount,
-                    totalPeers: totalPeers,
-                  ),
-                if (_isSyncActive(_lastSync)) ...<Widget>[
-                  const SizedBox(height: NeuSpace.md),
-                  _buildActiveSyncBanner(context, _lastSync!),
-                ],
-                const SizedBox(height: NeuSpace.md),
-                if (isWide)
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Expanded(
-                        flex: 5,
-                        child: _buildStorageCard(context, overview),
-                      ),
-                      const SizedBox(width: NeuSpace.md),
-                      Expanded(
-                        flex: 6,
-                        child: _buildRecentActivityCard(context, overview),
-                      ),
-                    ],
-                  )
-                else ...<Widget>[
-                  _buildStorageCard(context, overview),
-                  const SizedBox(height: NeuSpace.md),
-                  _buildDataHealthRow(context, overview),
-                  const SizedBox(height: NeuSpace.md),
-                  _buildRecentActivityCard(context, overview),
-                ],
-              ],
+                  ],
+                ),
+              ),
             ),
-          ),
-        );
+          );
       },
     );
   }
 
   Widget _buildAndroidKeepAliveTip(BuildContext context) {
-      final neu = NeuTheme.of(context);
+    final neu = NeuTheme.of(context);
     return NeuCard(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        backgroundColor: neu.accentSoft,
-        borderColor: neu.accent.withValues(alpha: 0.2),
+      backgroundColor: neu.accentSoft,
+      borderColor: neu.accent.withValues(alpha: 0.2),
       child: Row(
         children: <Widget>[
-            Icon(
+          Icon(
             Icons.battery_saver_rounded,
             size: 18,
-              color: neu.accent,
+            color: neu.accent,
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               '开启电池白名单可防止锁屏后后台服务休眠',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: neu.textPrimary,
+                    color: neu.textPrimary,
                   ),
             ),
           ),
@@ -289,13 +290,11 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
     required int onlineCount,
     required int totalPeers,
   }) {
-      final neu = NeuTheme.of(context);
+    final neu = NeuTheme.of(context);
     final running = overview?.serverRunning ?? false;
     final portText = overview == null
         ? (_loadFailed ? '状态读取失败' : '正在读取状态…')
-        : (overview.serverPort != null
-            ? '端口 :${overview.serverPort}'
-            : '等待启动');
+        : (overview.serverPort != null ? '端口 :${overview.serverPort}' : '等待启动');
     final lanIp = overview?.lanIp ?? '';
     final showIp = lanIp.isNotEmpty &&
         !lanIp.startsWith('198.18.') &&
@@ -304,12 +303,11 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
     return Row(
       children: <Widget>[
         Expanded(
-          child: NeuCard(
-            padding: const EdgeInsets.all(18),
-              backgroundColor: running ? neu.healthySoft : neu.surface,
+          child: _KpiCard(
+            backgroundColor: running ? neu.healthySoft : neu.surface,
             borderColor: running
-                  ? neu.healthy.withValues(alpha: 0.25)
-                  : neu.hairlineBorder,
+                ? neu.healthy.withValues(alpha: 0.25)
+                : neu.hairlineBorder,
             onTap: widget.onOpenSettings,
             child: Row(
               children: <Widget>[
@@ -317,10 +315,10 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                   icon: running
                       ? Icons.verified_user_rounded
                       : Icons.pause_circle_outline_rounded,
-                    color: running ? neu.healthy : neu.warning,
+                  color: running ? neu.healthy : neu.warning,
                   backgroundColor: running
-                        ? neu.healthy.withValues(alpha: 0.14)
-                        : neu.folderGoldSoft,
+                      ? neu.healthy.withValues(alpha: 0.14)
+                      : neu.folderGoldSoft,
                   size: 44,
                   iconSize: 22,
                 ),
@@ -331,16 +329,19 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                     children: <Widget>[
                       Text(
                         running ? '系统正常' : '本地服务未启动',
-                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
-                            ),
+                        style:
+                            Theme.of(context).textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
                       ),
                       const SizedBox(height: 3),
                       Text(
                         showIp ? '$portText · $lanIp' : portText,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall,
+                        style: _withTabular(
+                          Theme.of(context).textTheme.bodySmall,
+                        ),
                       ),
                     ],
                   ),
@@ -351,15 +352,14 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         ),
         const SizedBox(width: NeuSpace.md),
         Expanded(
-          child: NeuCard(
-            padding: const EdgeInsets.all(18),
+          child: _KpiCard(
             onTap: widget.onOpenPairing,
             child: Row(
               children: <Widget>[
-                  NeuIconBadge(
+                NeuIconBadge(
                   icon: Icons.devices_rounded,
-                    color: neu.accent,
-                    backgroundColor: neu.accentSoft,
+                  color: neu.accent,
+                  backgroundColor: neu.accentSoft,
                   size: 44,
                   iconSize: 22,
                 ),
@@ -370,14 +370,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                     children: <Widget>[
                       Text(
                         '$onlineCount',
-                        style:
-                            Theme.of(context).textTheme.headlineSmall?.copyWith(
-                                  fontWeight: FontWeight.w800,
-                                ),
+                        style: _withTabular(
+                          Theme.of(context)
+                              .textTheme
+                              .headlineSmall
+                              ?.copyWith(fontWeight: FontWeight.w800),
+                        ),
                       ),
                       Text(
                         '在线设备 · 共 $totalPeers 台',
-                        style: Theme.of(context).textTheme.bodySmall,
+                        style: _withTabular(
+                          Theme.of(context).textTheme.bodySmall,
+                        ),
                       ),
                     ],
                   ),
@@ -388,15 +392,14 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
         ),
         const SizedBox(width: NeuSpace.md),
         Expanded(
-          child: NeuCard(
-            padding: const EdgeInsets.all(18),
+          child: _KpiCard(
             onTap: widget.onOpenSnapshots,
             child: Row(
               children: <Widget>[
-                  NeuIconBadge(
+                NeuIconBadge(
                   icon: Icons.cloud_done_rounded,
-                    color: neu.chartIndigo,
-                    backgroundColor: neu.chartIndigoSoft,
+                  color: neu.chartIndigo,
+                  backgroundColor: neu.chartIndigoSoft,
                   size: 44,
                   iconSize: 22,
                 ),
@@ -409,14 +412,18 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                         SystemEnvHelper.formatBytes(
                           overview?.vaultUsedBytes ?? 0,
                         ),
-                        style:
-                            Theme.of(context).textTheme.headlineSmall?.copyWith(
-                                  fontWeight: FontWeight.w800,
-                                ),
+                        style: _withTabular(
+                          Theme.of(context)
+                              .textTheme
+                              .headlineSmall
+                              ?.copyWith(fontWeight: FontWeight.w800),
+                        ),
                       ),
                       Text(
                         '已保护 · ${overview?.syncRuleCount ?? 0} 个备份任务',
-                        style: Theme.of(context).textTheme.bodySmall,
+                        style: _withTabular(
+                          Theme.of(context).textTheme.bodySmall,
+                        ),
                       ),
                     ],
                   ),
@@ -435,7 +442,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
     required int onlineCount,
     required int totalPeers,
   }) {
-      final neu = NeuTheme.of(context);
+    final neu = NeuTheme.of(context);
     final running = overview?.serverRunning ?? false;
     final portText = overview == null
         ? (_loadFailed ? '状态读取失败' : '正在读取状态…')
@@ -447,10 +454,10 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
       children: <Widget>[
         NeuCard(
           padding: const EdgeInsets.all(16),
-            backgroundColor: running ? neu.healthySoft : neu.surface,
+          backgroundColor: running ? neu.healthySoft : neu.surface,
           borderColor: running
-                ? neu.healthy.withValues(alpha: 0.25)
-                : neu.hairlineBorder,
+              ? neu.healthy.withValues(alpha: 0.25)
+              : neu.hairlineBorder,
           onTap: widget.onOpenSettings,
           child: Row(
             children: <Widget>[
@@ -458,10 +465,10 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 icon: running
                     ? Icons.verified_user_rounded
                     : Icons.pause_circle_outline_rounded,
-                  color: running ? neu.healthy : neu.warning,
+                color: running ? neu.healthy : neu.warning,
                 backgroundColor: running
-                      ? neu.healthy.withValues(alpha: 0.14)
-                      : neu.folderGoldSoft,
+                    ? neu.healthy.withValues(alpha: 0.14)
+                    : neu.folderGoldSoft,
                 size: 42,
                 iconSize: 21,
               ),
@@ -496,10 +503,10 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 onTap: widget.onOpenPairing,
                 child: Row(
                   children: <Widget>[
-                      NeuIconBadge(
+                    NeuIconBadge(
                       icon: Icons.devices_rounded,
-                        color: neu.accent,
-                        backgroundColor: neu.accentSoft,
+                      color: neu.accent,
+                      backgroundColor: neu.accentSoft,
                       size: 36,
                       iconSize: 18,
                     ),
@@ -510,10 +517,12 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                         children: <Widget>[
                           Text(
                             '$onlineCount / $totalPeers',
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(fontWeight: FontWeight.w800),
+                            style: _withTabular(
+                              Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w800),
+                            ),
                           ),
                           Text(
                             '在线设备',
@@ -533,10 +542,10 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 onTap: widget.onOpenSnapshots,
                 child: Row(
                   children: <Widget>[
-                      NeuIconBadge(
+                    NeuIconBadge(
                       icon: Icons.cloud_sync_rounded,
-                        color: neu.chartIndigo,
-                        backgroundColor: neu.chartIndigoSoft,
+                      color: neu.chartIndigo,
+                      backgroundColor: neu.chartIndigoSoft,
                       size: 36,
                       iconSize: 18,
                     ),
@@ -547,10 +556,12 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                         children: <Widget>[
                           Text(
                             '${overview?.syncRuleCount ?? 0}',
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(fontWeight: FontWeight.w800),
+                            style: _withTabular(
+                              Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w800),
+                            ),
                           ),
                           Text(
                             '备份任务',
@@ -639,9 +650,11 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
               Text('存储使用', style: Theme.of(context).textTheme.titleMedium),
               Text(
                 '${SystemEnvHelper.formatBytes(used)} / ${SystemEnvHelper.formatBytes(quota)}',
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: neu.textSecondary,
-                    ),
+                style: _withTabular(
+                  Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: neu.textSecondary,
+                      ),
+                ),
               ),
             ],
           ),
@@ -663,14 +676,14 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                             _loadFailed ? '存储池读取失败。' : '暂无存储池。',
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
-                          const SizedBox(height: 8),
-                          NeuButton(
-                            label: _loadFailed ? '重新加载' : '新建存储池',
-                            tone: NeuButtonTone.neutral,
-                            onPressed: _loadFailed
-                                ? () => _refreshAll(silent: false)
-                                : widget.onOpenVault,
-                          ),
+                          if (_loadFailed) ...<Widget>[
+                            const SizedBox(height: 8),
+                            NeuButton(
+                              label: '重新加载',
+                              tone: NeuButtonTone.neutral,
+                              onPressed: () => _refreshAll(silent: false),
+                            ),
+                          ],
                         ],
                       )
                     : Column(
@@ -683,9 +696,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                                   height: 8,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
-                                    color: i == 0
-                                        ? neu.accent
-                                        : neu.chartSky,
+                                    color: i == 0 ? neu.accent : neu.chartSky,
                                   ),
                                 ),
                                 const SizedBox(width: 8),
@@ -702,8 +713,9 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                                   SystemEnvHelper.formatBytes(
                                     _vaults[i].usedBytes,
                                   ),
-                                  style:
-                                      Theme.of(context).textTheme.labelMedium,
+                                  style: _withTabular(
+                                    Theme.of(context).textTheme.labelMedium,
+                                  ),
                                 ),
                               ],
                             ),
@@ -738,8 +750,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 ? Icons.health_and_safety_rounded
                 : Icons.warning_amber_rounded,
             color: healthy ? neu.healthy : neu.warning,
-            backgroundColor:
-                healthy ? neu.healthySoft : neu.folderGoldSoft,
+            backgroundColor: healthy ? neu.healthySoft : neu.folderGoldSoft,
             size: 38,
             iconSize: 20,
           ),
@@ -754,9 +765,7 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  healthy
-                      ? '最近检查正常 · 点击查看历史版本'
-                      : '检测到 $corrupted 个异常块 · 点击处理',
+                  healthy ? '最近检查正常 · 点击查看历史版本' : '检测到 $corrupted 个异常块 · 点击处理',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
@@ -776,10 +785,12 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
     SystemOverviewModel? overview,
   ) {
     final neu = NeuTheme.of(context);
-    final activities = overview?.recentActivities ?? const <RecentActivityModel>[];
+    final activities =
+        overview?.recentActivities ?? const <RecentActivityModel>[];
 
     return NeuCard(
       padding: const EdgeInsets.all(20),
+      hoverable: true,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -789,9 +800,11 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
               Text('最近活动', style: Theme.of(context).textTheme.titleMedium),
               Text(
                 '${activities.length} 条记录',
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: neu.textSecondary,
-                    ),
+                style: _withTabular(
+                  Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: neu.textSecondary,
+                      ),
+                ),
               ),
             ],
           ),
@@ -809,46 +822,52 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
             )
           else
             for (var i = 0; i < activities.length; i++) ...<Widget>[
-              Row(
-                children: <Widget>[
-                  NeuIconBadge(
-                    icon: _iconForActivity(activities[i].kind),
-                    color: neu.accent,
-                    backgroundColor: neu.accentSoft,
-                    size: 36,
-                    iconSize: 18,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          activities[i].title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
-                        if (activities[i].detail.isNotEmpty) ...<Widget>[
-                          const SizedBox(height: 2),
+              NeuStaggeredFadeIn(
+                index: i,
+                child: Row(
+                  children: <Widget>[
+                    NeuIconBadge(
+                      icon: _iconForActivity(activities[i].kind),
+                      color: neu.accent,
+                      backgroundColor: neu.accentSoft,
+                      size: 36,
+                      iconSize: 18,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
                           Text(
-                            activities[i].detail,
+                            activities[i].title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall,
+                            style: Theme.of(context).textTheme.titleSmall,
                           ),
+                          if (activities[i].detail.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 2),
+                            Text(
+                              activities[i].detail,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    LanVaultBridge.formatRelativeTime(activities[i].timestamp),
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: neu.textSecondary,
-                        ),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Text(
+                      LanVaultBridge.formatRelativeTime(
+                          activities[i].timestamp),
+                      style: _withTabular(
+                        Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: neu.textSecondary,
+                            ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
               if (i < activities.length - 1)
                 const Padding(
@@ -873,5 +892,351 @@ class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingOb
       return Icons.cloud_done_outlined;
     }
     return Icons.history_rounded;
+  }
+}
+
+TextStyle? _withTabular(TextStyle? style) {
+  return style?.copyWith(
+    fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+  );
+}
+
+/// 可点击 KPI 卡片：悬停时右上角跳转箭头平滑提亮并向右上位移。
+class _KpiCard extends StatefulWidget {
+  const _KpiCard({
+    required this.child,
+    this.onTap,
+    this.backgroundColor,
+    this.borderColor,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final Color? backgroundColor;
+  final Color? borderColor;
+
+  @override
+  State<_KpiCard> createState() => _KpiCardState();
+}
+
+class _KpiCardState extends State<_KpiCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    final reduced = NeuMotion.isReduced(context);
+    final duration = reduced ? Duration.zero : NeuMotion.resolveState(context);
+    final curve = NeuMotion.resolveStateCurve(context);
+    return MouseRegion(
+      cursor:
+          widget.onTap == null ? MouseCursor.defer : SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: NeuCard(
+        padding: const EdgeInsets.all(18),
+        backgroundColor: widget.backgroundColor,
+        borderColor: widget.borderColor,
+        onTap: widget.onTap,
+        child: Stack(
+          fit: StackFit.passthrough,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.only(right: 18),
+              child: widget.child,
+            ),
+            Positioned(
+              top: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: _hovered ? 1 : 0.45,
+                  duration: duration,
+                  curve: curve,
+                  child: AnimatedContainer(
+                    duration: duration,
+                    curve: curve,
+                    transform: Matrix4.translationValues(
+                      !reduced && _hovered ? 2 : 0,
+                      !reduced && _hovered ? -2 : 0,
+                      0,
+                    ),
+                    child: Icon(
+                      Icons.north_east_rounded,
+                      size: 14,
+                      color: neu.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 首屏骨架：结构与 KPI、存储、最近活动保持一致，避免加载完成时跳动。
+class _DashboardSkeleton extends StatefulWidget {
+  const _DashboardSkeleton({required this.isWide});
+
+  final bool isWide;
+
+  @override
+  State<_DashboardSkeleton> createState() => _DashboardSkeletonState();
+}
+
+class _DashboardSkeletonState extends State<_DashboardSkeleton> {
+  Timer? _pulseTimer;
+  bool _bright = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _pulseTimer = Timer.periodic(NeuMotion.skeletonPeriod, (_) {
+      if (mounted) setState(() => _bright = !_bright);
+    });
+  }
+
+  @override
+  void dispose() {
+    _pulseTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    final reduced = NeuMotion.isReduced(context);
+    final duration = reduced ? Duration.zero : NeuMotion.skeletonBlend;
+    final fill = neu.insetSurface;
+    final highlight = Color.lerp(
+      neu.insetSurface,
+      neu.surface,
+      neu.isDark ? 0.30 : 0.55,
+    )!;
+
+    Widget bar({required double height, double? width, Color? color}) {
+      return Container(
+        height: height,
+        width: width,
+        decoration: BoxDecoration(
+          color: color ?? highlight,
+          borderRadius: BorderRadius.circular(NeuRadius.pill),
+        ),
+      );
+    }
+
+    Widget dot(double size) {
+      return Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: highlight,
+        ),
+      );
+    }
+
+    Widget card({required double height, required Widget child}) {
+      return Container(
+        height: height,
+        padding: const EdgeInsets.all(18),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: <Color>[fill, highlight],
+          ),
+          borderRadius: BorderRadius.circular(NeuRadius.card),
+          border: Border.all(
+            color: neu.hairlineBorder.withValues(alpha: 0.7),
+          ),
+        ),
+        child: child,
+      );
+    }
+
+    Widget kpiCard() {
+      return card(
+        height: 86,
+        child: Row(
+          children: <Widget>[
+            dot(40),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  bar(height: 12, width: 92),
+                  const SizedBox(height: 8),
+                  bar(height: 9, width: 132),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    Widget storageCard() {
+      return card(
+        height: 230,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            bar(height: 12, width: 104),
+            const SizedBox(height: 20),
+            Row(
+              children: <Widget>[
+                dot(96),
+                const SizedBox(width: 20),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      bar(height: 10, width: 128),
+                      const SizedBox(height: 10),
+                      bar(height: 10, width: 104),
+                      const SizedBox(height: 10),
+                      bar(height: 10, width: 84),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    Widget recentCard() {
+      return card(
+        height: 230,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            bar(height: 12, width: 104),
+            const SizedBox(height: 16),
+            for (var i = 0; i < 3; i++) ...<Widget>[
+              Row(
+                children: <Widget>[
+                  dot(32),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        bar(height: 10, width: 150),
+                        const SizedBox(height: 6),
+                        bar(height: 8, width: 96),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  bar(height: 9, width: 34),
+                ],
+              ),
+              if (i < 2) const SizedBox(height: 12),
+            ],
+          ],
+        ),
+      );
+    }
+
+    final content = widget.isWide
+        ? Column(
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Expanded(child: kpiCard()),
+                  const SizedBox(width: NeuSpace.md),
+                  Expanded(child: kpiCard()),
+                  const SizedBox(width: NeuSpace.md),
+                  Expanded(child: kpiCard()),
+                ],
+              ),
+              const SizedBox(height: NeuSpace.md),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(flex: 5, child: storageCard()),
+                  const SizedBox(width: NeuSpace.md),
+                  Expanded(flex: 6, child: recentCard()),
+                ],
+              ),
+            ],
+          )
+        : Column(
+            children: <Widget>[
+              card(
+                height: 74,
+                child: Row(
+                  children: <Widget>[
+                    dot(36),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          bar(height: 11, width: 88),
+                          const SizedBox(height: 7),
+                          bar(height: 9, width: 132),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: NeuSpace.sm + 4),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: card(
+                      height: 78,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          bar(height: 13, width: 58),
+                          const SizedBox(height: 7),
+                          bar(height: 9, width: 72),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: NeuSpace.sm + 4),
+                  Expanded(
+                    child: card(
+                      height: 78,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          bar(height: 13, width: 52),
+                          const SizedBox(height: 7),
+                          bar(height: 9, width: 68),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: NeuSpace.md),
+              storageCard(),
+              const SizedBox(height: NeuSpace.md),
+              recentCard(),
+            ],
+          );
+
+    return AnimatedOpacity(
+      opacity: reduced ? 0.82 : (_bright ? 0.95 : 0.55),
+      duration: duration,
+      curve: NeuMotion.skeletonCurve,
+      child: content,
+    );
   }
 }

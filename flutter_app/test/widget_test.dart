@@ -13,6 +13,7 @@ import 'package:lanvault_app/bridge/lanvault_bridge.dart';
 import 'package:lanvault_app/bridge/system_env_helper.dart';
 import 'package:lanvault_app/bridge/window_chrome.dart';
 import 'package:lanvault_app/features/backup/backup_screen.dart';
+import 'package:lanvault_app/features/clipboard/clipboard_screen.dart';
 import 'package:lanvault_app/features/settings/settings_screen.dart';
 import 'package:lanvault_app/features/snapshots/snapshots_screen.dart';
 import 'package:lanvault_app/features/vault/vault_screen.dart';
@@ -1070,6 +1071,99 @@ void main() {
     }
   });
 
+  test('warm-white and 稚黄 light skins use seed-to-white primary gradient', () {
+    final warmWhiteGroup = skinGroups.firstWhere(
+      (group) => group.id == SkinGroupId.warmWhite,
+    );
+    final targetSkins = <SkinDefinition>[
+      ...warmWhiteGroup.skins,
+      builtInSkins.firstWhere((skin) => skin.name == '稚黄'),
+    ];
+    for (final skin in targetSkins) {
+      final theme = NeuTheme(
+        palette: skin.light,
+        brightness: Brightness.light,
+        skinId: skin.id,
+        motionSpeed: MotionSpeed.balanced,
+      );
+      expect(
+        theme.primaryGradient.colors,
+        <Color>[skin.swatches.first, const Color(0xFFFFFFFF)],
+        reason: skin.name,
+      );
+      expect(
+        contrastRatio(skin.light.onAccent, skin.swatches.first),
+        greaterThanOrEqualTo(4.5),
+        reason: '${skin.name} start',
+      );
+      expect(
+        contrastRatio(skin.light.onAccent, const Color(0xFFFFFFFF)),
+        greaterThanOrEqualTo(4.5),
+        reason: '${skin.name} white end',
+      );
+    }
+  });
+
+  testWidgets('skin market keeps scroll position after selecting a skin',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(LanVaultApp(bridge: bridge));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('外观与动效').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('更换皮肤'));
+    await tester.pumpAndSettle();
+
+    final listScroll = find
+        .descendant(
+          of: find.byType(NeuDialog),
+          matching: find.byType(SingleChildScrollView),
+        )
+        .last;
+    await tester.drag(listScroll, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    // Preview thumbnails make each skin card taller; bring the target into
+    // view before recording the offset under test.
+    await tester.ensureVisible(find.text('嫩菊'));
+    await tester.pumpAndSettle();
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(of: listScroll, matching: find.byType(Scrollable)),
+    );
+    final beforeOffset = scrollable.position.pixels;
+    expect(beforeOffset, greaterThan(100));
+
+    await tester.tap(find.text('嫩菊'));
+    await tester.pumpAndSettle();
+
+    final scrollableAfter = tester.state<ScrollableState>(
+      find.descendant(of: listScroll, matching: find.byType(Scrollable)),
+    );
+    expect(scrollableAfter.position.pixels, equals(beforeOffset));
+
+    // Verify ThemeRevealHost animates on subsequent switches too.
+    await tester.ensureVisible(find.text('鹅黄'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('鹅黄'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final revealPainters = find.byWidgetPredicate(
+      (w) =>
+          w is CustomPaint &&
+          w.painter.runtimeType.toString() == '_ThemeRevealPainter',
+    );
+    expect(revealPainters, findsOneWidget);
+    await tester.pumpAndSettle();
+  });
+
   // Regression guard for the mixColor channel/negative-amount bugs: a clamped
   // negative used to return the canvas unchanged, collapsing every light
   // palette to white-on-white.
@@ -1078,11 +1172,40 @@ void main() {
       for (final palette in <SkinPalette>[skin.light, skin.dark]) {
         final label = '${skin.name} ${palette == skin.dark ? 'dark' : 'light'}';
         expect(contrastRatio(palette.textPrimary, palette.canvas),
-            greaterThanOrEqualTo(4.5), reason: 'textPrimary $label');
+            greaterThanOrEqualTo(4.5),
+            reason: 'textPrimary $label');
         expect(contrastRatio(palette.textSecondary, palette.surface),
-            greaterThanOrEqualTo(4.5), reason: 'textSecondary $label');
+            greaterThanOrEqualTo(4.5),
+            reason: 'textSecondary $label');
       }
     }
+  });
+
+  test('default light palette status colors and Chinese typography meet craft floor', () {
+    expect(
+      contrastRatio(defaultLightPalette.textSecondary, defaultLightPalette.canvas),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.healthy, defaultLightPalette.surface),
+      greaterThanOrEqualTo(3.0),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.healthyAlt, defaultLightPalette.healthySoft),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.warning, defaultLightPalette.folderGoldSoft),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(
+      contrastRatio(defaultLightPalette.danger, defaultLightPalette.dangerSoft),
+      greaterThanOrEqualTo(4.5),
+    );
+
+    final theme = buildLanVaultTheme();
+    expect(theme.textTheme.headlineSmall?.letterSpacing, equals(0));
+    expect(theme.textTheme.titleMedium?.letterSpacing, equals(0));
   });
 
   testWidgets('slide viewport settles on the latest rapid selection',
@@ -1157,6 +1280,204 @@ void main() {
       find.byType(SlideSwitchViewport),
     );
     expect(viewport.index, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('slide viewport never paints inactive pages', (tester) async {
+    var selectedIndex = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLanVaultTheme(),
+        home: StatefulBuilder(
+          builder: (context, setState) => Scaffold(
+            body: SlideSwitchViewport(
+              index: selectedIndex,
+              children: const <Widget>[
+                Text('page zero'),
+                Text('page one'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('page zero'), findsOneWidget);
+    final restingOpacity = tester.widget<Opacity>(
+      find
+          .descendant(
+            of: find.byType(SlideSwitchViewport),
+            matching: find.byType(Opacity),
+          )
+          .first,
+    );
+    expect(restingOpacity.opacity, 1.0);
+
+    final state = tester.state<State<StatefulBuilder>>(
+      find.byType(StatefulBuilder),
+    );
+    (state as dynamic).setState(() => selectedIndex = 1);
+    await tester.pumpAndSettle();
+
+    expect(find.text('page one'), findsOneWidget);
+    expect(find.text('page zero'), findsNothing);
+    final switchedOpacity = tester.widget<Opacity>(
+      find
+          .descendant(
+            of: find.byType(SlideSwitchViewport),
+            matching: find.byType(Opacity),
+          )
+          .first,
+    );
+    expect(switchedOpacity.opacity, 1.0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('settings opens as a regular page without overlay chrome',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(LanVaultApp(bridge: bridge));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsScreen), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('settings-rail')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('settings-detail-panel')),
+        findsOneWidget);
+    final contentRect = tester.getRect(find.byType(SlideSwitchViewport));
+    final settingsRect = tester.getRect(find.byType(SettingsScreen));
+    expect(settingsRect, contentRect);
+    expect(find.byTooltip('关闭设置'), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('settings-modal-panel')),
+      findsNothing,
+    );
+
+    await tester.tap(find.text('存储').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsScreen), findsNothing);
+    expect(find.text('还没有存储池'), findsOneWidget);
+
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsScreen), findsOneWidget);
+  });
+
+  testWidgets('settings panels follow light/dark theme changes',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+      observeSystem: false,
+    );
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(() {
+      bridge.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      LanVaultApp(bridge: bridge, appearance: controller),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+
+    Color panelColor(String key) {
+      final container = tester.widget<Container>(
+        find.byKey(ValueKey<String>(key)),
+      );
+      return (container.decoration! as BoxDecoration).color!;
+    }
+
+    final lightSurface = controller.themeData.extension<NeuTheme>()!.surface;
+    expect(panelColor('settings-rail'), lightSurface);
+    expect(panelColor('settings-detail-panel'), lightSurface);
+
+    controller.setThemeMode(ThemeModePreference.dark);
+    await tester.pumpAndSettle();
+    final darkTheme = controller.themeData.extension<NeuTheme>()!;
+    expect(panelColor('settings-rail'), darkTheme.surface);
+    expect(panelColor('settings-detail-panel'), darkTheme.surface);
+    expect(panelColor('settings-rail'), isNot(lightSurface));
+
+    controller.setThemeMode(ThemeModePreference.light);
+    await tester.pumpAndSettle();
+    expect(panelColor('settings-rail'), lightSurface);
+    expect(panelColor('settings-detail-panel'), lightSurface);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('transfer composer is hidden without a selected peer',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildLanVaultTheme(),
+        home: Scaffold(body: ClipboardScreen(bridge: bridge)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('先配对一台设备'), findsOneWidget);
+    expect(find.text('输入文字或链接发送…'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('repeated light/dark toggles complete without errors',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+      observeSystem: false,
+    );
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    addTearDown(() {
+      bridge.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      LanVaultApp(bridge: bridge, appearance: controller),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.byTooltip('切换到夜间模式'));
+      await tester.pumpAndSettle();
+      expect(controller.themeMode, ThemeModePreference.dark);
+      expect(
+        find.byKey(const ValueKey<String>('settings-detail-panel')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byTooltip('切换到日间模式'));
+      await tester.pumpAndSettle();
+      expect(controller.themeMode, ThemeModePreference.light);
+    }
     expect(tester.takeException(), isNull);
   });
 }

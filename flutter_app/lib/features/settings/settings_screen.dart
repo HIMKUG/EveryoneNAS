@@ -60,106 +60,9 @@ class _SettingsScreenState extends State<SettingsScreen>
   void _showSkinMarket() {
     showNeuDialog<void>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          final appearance = AppearanceScope.of(context);
-          final query = _searchController.text.trim().toLowerCase();
-          final groups = query.isEmpty
-              ? skinGroups
-              : skinGroups
-                  .map((group) => SkinGroup(
-                        id: group.id,
-                        label: group.label,
-                        skins: group.skins.where((skin) {
-                          return skin.name.toLowerCase().contains(query) ||
-                              group.label.toLowerCase().contains(query);
-                        }).toList(growable: false),
-                      ))
-                  .where((group) => group.skins.isNotEmpty)
-                  .toList(growable: false);
-          return NeuDialog(
-            title: '皮肤市场',
-            subtitle: '搜索名称或分类，点击色板即时预览并应用',
-            maxWidth: 680,
-            actions: <Widget>[
-              NeuButton(
-                label: '恢复柔冰蓝',
-                onPressed: () {
-                  _applyAppearance(
-                      context, () => appearance.setSkin(defaultSkin));
-                  Navigator.of(dialogContext).pop();
-                },
-              ),
-              NeuButton(
-                label: '完成',
-                tone: NeuButtonTone.primary,
-                onPressed: () => Navigator.of(dialogContext).pop(),
-              ),
-            ],
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                NeuInsetField(
-                  controller: _searchController,
-                  hint: '搜索皮肤，例如：赤陶、蓝色、舒适',
-                  prefixIcon: Icons.search_rounded,
-                  onSubmitted: (_) => setDialogState(() {}),
-                ),
-                const SizedBox(height: 12),
-                Flexible(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 420),
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          for (final group in groups) ...<Widget>[
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(2, 10, 2, 7),
-                              child: Text(
-                                group.label,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .labelMedium
-                                    ?.copyWith(
-                                        color: NeuTheme.of(context).accent),
-                              ),
-                            ),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: <Widget>[
-                                for (final skin in group.skins)
-                                  _SkinMarketCard(
-                                    skin: skin,
-                                    selected: appearance.skinId == skin.id,
-                                    onTap: () => _applyAppearance(
-                                      context,
-                                      () => appearance.setSkin(skin),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
-                          if (groups.isEmpty)
-                            Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Text(
-                                '没有匹配的皮肤，请换一个关键词。',
-                                textAlign: TextAlign.center,
-                                style: Theme.of(context).textTheme.bodyMedium,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
+      builder: (dialogContext) => _SkinMarketDialog(
+        searchController: _searchController,
+        onApplyAppearance: _applyAppearance,
       ),
     );
   }
@@ -594,7 +497,8 @@ class _SettingsScreenState extends State<SettingsScreen>
           subtitle: '会立即停止本机存储服务，并清除已留档的密码；再次启动需要重新设置。',
           maxWidth: 420,
           actions: <Widget>[
-            NeuButton(label: '取消', onPressed: () => Navigator.of(ctx).pop(false)),
+            NeuButton(
+                label: '取消', onPressed: () => Navigator.of(ctx).pop(false)),
             NeuButton(
               label: '关闭并停服',
               tone: NeuButtonTone.danger,
@@ -1029,83 +933,72 @@ class _SettingsScreenState extends State<SettingsScreen>
       );
     }
 
-    // 桌面端：左侧 5 项清爽分类 + 右侧最大宽度 720px 分组卡
-    return Padding(
-      padding: const EdgeInsets.all(NeuSpace.lg),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          SizedBox(
-            width: 196,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Text(
-                  '设置',
-                  style: Theme.of(context)
-                      .textTheme
-                      .headlineSmall
-                      ?.copyWith(fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: neu.surface,
-                    borderRadius: const BorderRadius.all(Radius.circular(16)),
-                    border: Border.all(color: neu.hairlineBorder),
-                    boxShadow: neu.extrudedShadows,
-                  ),
-                  child: Column(
-                    children: <Widget>[
-                      for (final entry
-                          in const <(_SettingsSection, String, IconData)>[
-                        (_SettingsSection.general, '常规与节点', Icons.tune_rounded),
-                        (
-                          _SettingsSection.appearance,
-                          '外观与动效',
-                          Icons.palette_outlined
-                        ),
-                        (
-                          _SettingsSection.backup,
-                          '备份与容灾',
-                          Icons.cloud_sync_outlined
-                        ),
-                        (
-                          _SettingsSection.webSecurity,
-                          'Web 访问与安全',
-                          Icons.shield_outlined
-                        ),
-                        (
-                          _SettingsSection.serviceDiag,
-                          '服务与诊断',
-                          Icons.dns_outlined
-                        ),
-                        (
-                          _SettingsSection.about,
-                          '关于',
-                          Icons.info_outline_rounded
-                        ),
-                      ]) ...<Widget>[
-                        NavRailItem(
-                          label: entry.$2,
-                          icon: entry.$3,
-                          selectedIcon: entry.$3,
-                          selected: _desktopSection == entry.$1,
-                          onTap: () =>
-                              setState(() => _desktopSection = entry.$1),
-                        ),
-                        if (entry.$1 != _SettingsSection.about)
-                          const SizedBox(height: 4),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
+    // 桌面端：左侧分类栏与右侧详情面板共用同一条顶线。
+    final desktopBody = Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        SizedBox(
+          width: 204,
+          child: Container(
+            key: const ValueKey<String>('settings-rail'),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: neu.surface,
+              borderRadius: const BorderRadius.all(Radius.circular(16)),
+              border: Border.all(color: neu.hairlineBorder),
+              boxShadow: neu.extrudedShadows,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  for (final entry
+                      in const <(_SettingsSection, String, IconData)>[
+                    (_SettingsSection.general, '常规与节点', Icons.tune_rounded),
+                    (
+                      _SettingsSection.appearance,
+                      '外观与动效',
+                      Icons.palette_outlined
+                    ),
+                    (
+                      _SettingsSection.backup,
+                      '备份与容灾',
+                      Icons.cloud_sync_outlined
+                    ),
+                    (
+                      _SettingsSection.webSecurity,
+                      'Web 访问与安全',
+                      Icons.shield_outlined
+                    ),
+                    (_SettingsSection.serviceDiag, '服务与诊断', Icons.dns_outlined),
+                    (_SettingsSection.about, '关于', Icons.info_outline_rounded),
+                  ]) ...<Widget>[
+                    NavRailItem(
+                      label: entry.$2,
+                      icon: entry.$3,
+                      selectedIcon: entry.$3,
+                      selected: _desktopSection == entry.$1,
+                      onTap: () => setState(() => _desktopSection = entry.$1),
+                    ),
+                    if (entry.$1 != _SettingsSection.about)
+                      const SizedBox(height: 4),
+                  ],
+                ],
+              ),
             ),
           ),
-          const SizedBox(width: NeuSpace.lg),
-          Expanded(
+        ),
+        const SizedBox(width: NeuSpace.md),
+        Expanded(
+          child: Container(
+            key: const ValueKey<String>('settings-detail-panel'),
+            padding: const EdgeInsets.fromLTRB(20, 12, 18, 20),
+            decoration: BoxDecoration(
+              color: neu.surface,
+              borderRadius: const BorderRadius.all(Radius.circular(18)),
+              border: Border.all(color: neu.hairlineBorder),
+              boxShadow: neu.extrudedShadows,
+            ),
             child: SingleChildScrollView(
               child: Align(
                 alignment: Alignment.topLeft,
@@ -1122,6 +1015,24 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
             ),
           ),
+        ),
+      ],
+    );
+
+    return Padding(
+      padding: const EdgeInsets.all(NeuSpace.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            '设置',
+            style: Theme.of(context)
+                .textTheme
+                .headlineSmall
+                ?.copyWith(fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: NeuSpace.md),
+          Expanded(child: desktopBody),
         ],
       ),
     );
@@ -1168,10 +1079,9 @@ class _SettingsScreenState extends State<SettingsScreen>
       padding: EdgeInsets.fromLTRB(6, topPadding, 6, 8),
       child: Text(
         title,
-        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-              color: neu.accent,
+        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              color: neu.isDark ? neu.textPrimary : neu.accent,
               fontWeight: FontWeight.w700,
-              fontSize: 13,
             ),
       ),
     );
@@ -1262,44 +1172,46 @@ class _SettingsScreenState extends State<SettingsScreen>
 
     return _SettingsGroupCard(
       children: <Widget>[
-        _SettingsSwitchRow(
-          title: '仅 Wi-Fi 下执行同步',
-          subtitle: '避免消耗移动蜂窝流量',
-          value: _policy.wifiOnly,
-          onChanged: (v) => unawaited(
-            _savePolicyImmediate(
-              PowerNetworkPolicyModel(
-                wifiOnly: v,
-                allowedSsids: _policy.allowedSsids,
-                requireCharging: _policy.requireCharging,
-                maxKbps: _policy.maxKbps,
+        if (Platform.isAndroid) ...<Widget>[
+          _SettingsSwitchRow(
+            title: '仅 Wi-Fi 下执行同步',
+            subtitle: '避免消耗移动蜂窝流量',
+            value: _policy.wifiOnly,
+            onChanged: (v) => unawaited(
+              _savePolicyImmediate(
+                PowerNetworkPolicyModel(
+                  wifiOnly: v,
+                  allowedSsids: _policy.allowedSsids,
+                  requireCharging: _policy.requireCharging,
+                  maxKbps: _policy.maxKbps,
+                ),
               ),
             ),
           ),
-        ),
-        _SettingsSwitchRow(
-          title: '仅充电时全速上传',
-          subtitle: '未充电时降低后台耗电',
-          value: _policy.requireCharging,
-          onChanged: (v) => unawaited(
-            _savePolicyImmediate(
-              PowerNetworkPolicyModel(
-                wifiOnly: _policy.wifiOnly,
-                allowedSsids: _policy.allowedSsids,
-                requireCharging: v,
-                maxKbps: _policy.maxKbps,
+          _SettingsSwitchRow(
+            title: '仅充电时全速上传',
+            subtitle: '未充电时降低后台耗电',
+            value: _policy.requireCharging,
+            onChanged: (v) => unawaited(
+              _savePolicyImmediate(
+                PowerNetworkPolicyModel(
+                  wifiOnly: _policy.wifiOnly,
+                  allowedSsids: _policy.allowedSsids,
+                  requireCharging: v,
+                  maxKbps: _policy.maxKbps,
+                ),
               ),
             ),
           ),
-        ),
-        _SettingsValueRow(
-          title: '允许同步的家庭 Wi-Fi',
-          value: _policy.allowedSsids.isEmpty
-              ? '不限制'
-              : '${_policy.allowedSsids.length} 个网络',
-          icon: Icons.chevron_right_rounded,
-          onTap: _openAllowedWifiDialog,
-        ),
+          _SettingsValueRow(
+            title: '允许同步的家庭 Wi-Fi',
+            value: _policy.allowedSsids.isEmpty
+                ? '不限制'
+                : '${_policy.allowedSsids.length} 个网络',
+            icon: Icons.chevron_right_rounded,
+            onTap: _openAllowedWifiDialog,
+          ),
+        ],
         _SettingsValueRow(
           title: '上传限速',
           value: speedText,
@@ -1686,6 +1598,16 @@ class _SkinMarketCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
+    final palette = skin.paletteFor(neu.brightness);
+    final previewRadius = NeuRadius.concentric(
+      NeuRadius.control,
+      NeuSpace.xs,
+    );
+    final chipRadius = NeuRadius.concentric(
+      NeuRadius.control,
+      NeuSpace.sm,
+      min: NeuSpace.xs,
+    );
     return Semantics(
       button: true,
       selected: selected,
@@ -1698,7 +1620,7 @@ class _SkinMarketCard extends StatelessWidget {
           duration: NeuMotion.resolveState(context),
           curve: NeuMotion.resolveStateCurve(context),
           width: 132,
-          padding: const EdgeInsets.all(10),
+          padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
             color: selected ? neu.accentSoft : neu.surface,
             borderRadius:
@@ -1711,27 +1633,93 @@ class _SkinMarketCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Row(
+              Stack(
                 children: <Widget>[
-                  for (final swatch in skin.swatches) ...<Widget>[
-                    Container(
-                      width: 24,
-                      height: 24,
-                      decoration: BoxDecoration(
-                        color: swatch,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: neu.hairlineBorder),
+                  Container(
+                    height: 44,
+                    clipBehavior: Clip.antiAlias,
+                    decoration: BoxDecoration(
+                      color: palette.canvas,
+                      borderRadius: BorderRadius.circular(previewRadius),
+                      border: Border.all(color: palette.hairlineBorder),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Container(width: 18, color: palette.chromeSurface),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.all(NeuSpace.xs),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                Container(
+                                  height: 9,
+                                  decoration: BoxDecoration(
+                                    color: palette.surface,
+                                    borderRadius:
+                                        BorderRadius.circular(chipRadius),
+                                    border: Border.all(
+                                      color: palette.hairlineBorder,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: NeuSpace.xs),
+                                Row(
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: Container(
+                                        height: 11,
+                                        decoration: BoxDecoration(
+                                          color: palette.surface,
+                                          borderRadius:
+                                              BorderRadius.circular(chipRadius),
+                                          border: Border.all(
+                                            color: palette.hairlineBorder,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: NeuSpace.xs),
+                                    Container(
+                                      width: 14,
+                                      height: 11,
+                                      decoration: BoxDecoration(
+                                        color: palette.accent,
+                                        borderRadius: BorderRadius.circular(
+                                          chipRadius,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (selected)
+                    Positioned(
+                      top: NeuSpace.xs,
+                      right: NeuSpace.xs,
+                      child: Container(
+                        padding: const EdgeInsets.all(1),
+                        decoration: BoxDecoration(
+                          color: palette.surface.withValues(alpha: 0.9),
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.check_circle_rounded,
+                          size: 14,
+                          color: neu.accent,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 4),
-                  ],
-                  const Spacer(),
-                  if (selected)
-                    Icon(Icons.check_circle_rounded,
-                        size: 18, color: neu.accent),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: NeuSpace.xs),
               Text(
                 skin.name,
                 maxLines: 1,
@@ -1741,6 +1729,140 @@ class _SkinMarketCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _SkinMarketDialog extends StatefulWidget {
+  const _SkinMarketDialog({
+    required this.searchController,
+    required this.onApplyAppearance,
+  });
+
+  final TextEditingController searchController;
+  final Future<void> Function(BuildContext triggerContext, VoidCallback change)
+      onApplyAppearance;
+
+  @override
+  State<_SkinMarketDialog> createState() => _SkinMarketDialogState();
+}
+
+class _SkinMarketDialogState extends State<_SkinMarketDialog> {
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appearance = AppearanceScope.of(context);
+    final query = widget.searchController.text.trim().toLowerCase();
+    final groups = query.isEmpty
+        ? skinGroups
+        : skinGroups
+            .map((group) => SkinGroup(
+                  id: group.id,
+                  label: group.label,
+                  skins: group.skins.where((skin) {
+                    return skin.name.toLowerCase().contains(query) ||
+                        group.label.toLowerCase().contains(query);
+                  }).toList(growable: false),
+                ))
+            .where((group) => group.skins.isNotEmpty)
+            .toList(growable: false);
+    final maxListHeight =
+        (MediaQuery.sizeOf(context).height * 0.88 - 270).clamp(180.0, 420.0);
+
+    return NeuDialog(
+      title: '皮肤市场',
+      subtitle: '搜索名称或分类，点击色板即时预览并应用',
+      maxWidth: 680,
+      actions: <Widget>[
+        NeuButton(
+          label: '恢复柔冰蓝',
+          onPressed: () {
+            widget.onApplyAppearance(
+              context,
+              () => appearance.setSkin(defaultSkin),
+            );
+            Navigator.of(context).pop();
+          },
+        ),
+        NeuButton(
+          label: '完成',
+          tone: NeuButtonTone.primary,
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          NeuInsetField(
+            controller: widget.searchController,
+            hint: '搜索皮肤，例如：赤陶、蓝色、舒适',
+            prefixIcon: Icons.search_rounded,
+            onSubmitted: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 12),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxListHeight),
+            child: Scrollbar(
+              controller: _scrollController,
+              thumbVisibility: true,
+              child: SingleChildScrollView(
+                controller: _scrollController,
+                primary: false,
+                padding: const EdgeInsets.only(right: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    for (final group in groups) ...<Widget>[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 10, 2, 7),
+                        child: Text(
+                          group.label,
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelMedium
+                              ?.copyWith(color: NeuTheme.of(context).accent),
+                        ),
+                      ),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          for (final skin in group.skins)
+                            _SkinMarketCard(
+                              skin: skin,
+                              selected: appearance.skinId == skin.id,
+                              onTap: () => widget.onApplyAppearance(
+                                context,
+                                () => appearance.setSkin(skin),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                    if (groups.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          '没有匹配的皮肤，请换一个关键词。',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
