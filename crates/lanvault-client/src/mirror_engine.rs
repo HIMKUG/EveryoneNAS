@@ -200,7 +200,7 @@ pub fn execute_mirror_sync(
 ) -> Result<MirrorApplyReport, ClientError> {
     validate_mirror_target_root(target_root)?;
 
-    if !source_gen.complete {
+    if !source_gen.complete || !source_gen.blocked_reasons.is_empty() {
         return Err(ClientError::InvalidInput(format!(
             "refusing mirror sync for binding `{}`: source scan is incomplete ({} blocked, {} volatile)",
             binding.binding_id,
@@ -216,8 +216,21 @@ pub fn execute_mirror_sync(
         )));
     }
 
+    // Recover only when the authorized rule is run with a complete source scan.
+    // Recovery may publish a staged file, so enumerate the target *afterwards*.
+    let recovery = recover_journal(db, target_root, archive_root, &binding.binding_id, Some(source_gen))?;
+    if recovery.conflict_blocked != 0 {
+        let blocked = db.list_unfinished_mirror_journals(Some(&binding.binding_id))?;
+        return Ok(MirrorApplyReport {
+            operation_id: operation_id.to_string(),
+            binding_id: binding.binding_id.clone(),
+            conflict_blocked: blocked.into_iter().map(|item| item.path_key).collect(),
+            ..Default::default()
+        });
+    }
+
     let target_gen = scan_source_generation(target_root, &[MIRROR_STAGING_DIR.to_string()])?;
-    if !target_gen.complete {
+    if !target_gen.complete || !target_gen.collisions.is_empty() {
         return Err(ClientError::InvalidInput(format!(
             "refusing mirror sync for binding `{}`: target scan is incomplete",
             binding.binding_id
@@ -723,6 +736,16 @@ pub fn recover_mirror_journal(
     archive_root: &Path,
     binding_id: &str,
 ) -> Result<MirrorRecoveryReport, ClientError> {
+    recover_journal(db, target_root, archive_root, binding_id, None)
+}
+
+fn recover_journal(
+    db: &Database,
+    target_root: &Path,
+    archive_root: &Path,
+    binding_id: &str,
+    source: Option<&SourceGeneration>,
+) -> Result<MirrorRecoveryReport, ClientError> {
     validate_mirror_target_root(target_root)?;
 
     let unfinished = db.list_unfinished_mirror_journals(Some(binding_id))?;
@@ -733,8 +756,59 @@ pub fn recover_mirror_journal(
     };
 
     for entry in unfinished {
+        if lanvault_core::normalize_canonical_path(&entry.path_key)? != entry.path_key {
+            return Err(ClientError::InvalidInput("invalid journal target path".into()));
+        }
         let target_path = target_root.join(&entry.path_key);
         let staging_path = entry.staging_path.as_deref().map(PathBuf::from);
+        let mut checked = target_root.to_path_buf();
+        for component in Path::new(&entry.path_key).components() {
+            checked.push(component);
+            reject_mirror_link(&checked)?;
+        }
+        if let Some(path) = &staging_path {
+            let staging = target_root.join(MIRROR_STAGING_DIR);
+            if path != &staging.join(format!("{}.tmp", entry.journal_id))
+                || Uuid::parse_str(&entry.journal_id).is_err()
+            {
+                return Err(ClientError::InvalidInput("invalid mirror staging location".into()));
+            }
+            reject_mirror_link(&staging)?;
+            reject_mirror_link(path)?;
+        }
+        if let Some(source) = source {
+            let current = source.entries.binary_search_by(|e| e.path_key.cmp(&entry.path_key))
+                .ok().map(|index| &source.entries[index]);
+            let agrees = |file: &Path| -> Result<bool, ClientError> {
+                Ok(file.is_file() && Some(hash_file_strict(file)?) == current.and_then(|e| e.content_hash))
+            };
+            if entry.phase == "conflict_blocked" {
+                // A user may have already reconciled the two copies. Never replay
+                // a conflicting write simply because the job was retried.
+                if agrees(&target_path)? || (current.is_none() && !target_path.try_exists()?) {
+                    db.update_mirror_journal_phase(&entry.journal_id, "committed", None)?;
+                    report.committed += 1;
+                    continue;
+                }
+            }
+            let invalid = match entry.phase.as_str() {
+                "staged" | "applied" | "verified" if staging_path.is_some() => {
+                    let staged = staging_path.as_ref().filter(|p| p.is_file());
+                    let candidate = staged.map_or(&target_path, |path| path);
+                    !agrees(candidate)? || (staged.is_some()
+                        && target_path.try_exists()? != entry.expected_prev_hash.is_some())
+                }
+                "applied" | "verified" => target_path.try_exists()?,
+                "planned" => target_path.try_exists()? != entry.expected_prev_hash.is_some(),
+                _ => false,
+            };
+            if invalid {
+                db.update_mirror_journal_phase(&entry.journal_id, "conflict_blocked",
+                    Some("recovery found a missing or changed copy; review the source and target"))?;
+                report.conflict_blocked += 1;
+                continue;
+            }
+        }
 
         match entry.phase.as_str() {
             "conflict_blocked" => {
@@ -920,6 +994,18 @@ pub fn recover_mirror_journal(
     Ok(report)
 }
 
+fn reject_mirror_link(path: &Path) -> Result<(), ClientError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() || is_reparse_point(&meta) => Err(ClientError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "refusing to replay a mirror operation through a link".into(),
+        }),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn archive_target_file(
     db: &Database,
@@ -1047,6 +1133,7 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<[u8; 32], ClientError> {
         }
         writer.write_all(&buf[..n])?;
     }
+    writer.set_modified(reader.get_ref().metadata()?.modified()?)?;
     writer.sync_all()?;
     drop(writer);
     // Re-read written file from disk to verify actual persisted bytes.
@@ -1064,11 +1151,8 @@ fn replace_file_atomically(
             target_path.display()
         )));
     }
-    // Always replace via rename (never in-place write), so hardlinks are cleanly broken.
-    #[cfg(windows)]
-    if allow_overwrite && target_path.exists() {
-        fs::remove_file(target_path)?;
-    }
+    // Same-volume rename replaces an existing file on Windows as well. Never
+    // unlink the old target first: a failed rename must leave it intact.
     fs::rename(staging_path, target_path)?;
     Ok(())
 }
@@ -1111,4 +1195,21 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_replacement_preserves_the_previous_file() {
+        let root = std::env::temp_dir().join(format!("mirror-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("keep");
+        fs::write(&target, b"original").unwrap();
+        assert!(replace_file_atomically(&root.join("missing"), &target, true).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 }

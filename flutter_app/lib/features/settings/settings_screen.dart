@@ -6,31 +6,54 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/lanvault_bridge.dart';
 import '../../bridge/system_env_helper.dart';
+import '../../theme/nav_icons.dart';
 import '../../theme/neu_theme.dart';
 import '../../theme/neu_toast.dart';
 import '../../theme/appearance_controller.dart';
 import '../../theme/skins.dart';
 import '../../theme/theme_reveal.dart';
 import '../../widgets/nav_rail_item.dart';
+import '../../widgets/workspace_controls.dart';
+import '../intro/intro_policy.dart';
 
-enum _SettingsSection {
-  general,
-  appearance,
-  backup,
-  webSecurity,
-  serviceDiag,
-  about,
+// 设置页（6 大分类：常规与节点 / 外观与动效 / 备份与容灾 / Web 访问与安全 / 服务与诊断 / 关于）。
+// 主任务：清晰分离“已保存的偏好配置”与“当前实际运行状态”（如服务运行态、IPv6 实际监听与待重启生效提示），
+// 高风险动作（关闭 Web 密码、主密钥导出、清空日志）使用明确确认与风险说明，避免与普通开关混淆。
+// 响应式布局：宽屏由工作台主侧栏切换分类，右侧限宽 840px 便于横向扫描；窄屏单列纵向分区展示。
+enum SettingsSection {
+  general('常规与节点', Icons.tune_rounded, AppIconGlyph.general,
+      '设置本机承担的角色和服务启动方式。'),
+  appearance('外观与动效', Icons.palette_outlined, AppIconGlyph.appearance,
+      '调整这台设备的颜色、动画和开场方式。'),
+  backup('备份与容灾', Icons.cloud_sync_outlined, AppIconGlyph.backupPolicy,
+      '管理上传带宽和磁盘空间不足时的备用目录。'),
+  webSecurity('Web 访问与安全', Icons.shield_outlined, AppIconGlyph.webSecurity,
+      '管理本地访问、备份完整性和主密钥。'),
+  serviceDiag('服务与诊断', Icons.dns_outlined, AppIconGlyph.serviceDiag,
+      '检查连接状态、调整网络监听或查看日志。'),
+  about('关于', Icons.info_outline_rounded, AppIconGlyph.about, '应用版本与设备支持信息。');
+
+  const SettingsSection(this.label, this.icon, this.glyph, this.description);
+  final String label;
+  final IconData icon;
+  final AppIconGlyph glyph;
+  final String description;
 }
 
-/// 设置页（重构版，全面对标 Settings 参考图）：
-/// - 移动端（< 840px）：单一纵向分组白卡列表（蓝字小节标题 + 圆角白卡），彻底取消顶部两排 6 药丸按钮。
-/// - 桌面端（>= 840px）：左侧 5 项清爽分类 + 右侧最大宽度 720px 分组白卡。
-/// - 所有开关即改即生效，彻底移除“保存备份与网络策略”按钮与重复的“立即校验”蓝按钮。
-/// - 统一收口权限、主/备异盘目录、Web 访问密码保护（默认关闭可选开关）与应急重启服务。
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key, required this.bridge});
+  const SettingsScreen({
+    super.key,
+    required this.bridge,
+    this.initialSection,
+    this.onSectionChanged,
+    this.introPolicy,
+  });
 
   final LanVaultBridge bridge;
+  // When the app sidebar owns navigation, do not repeat a rail in this pane.
+  final SettingsSection? initialSection;
+  final ValueChanged<SettingsSection>? onSectionChanged;
+  final IntroPolicy? introPolicy;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -68,108 +91,110 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Widget _buildAppearanceGroup(BuildContext context) {
-    final appearance =
-        AppearanceScope.maybeOf(context) ?? AppearanceController.memory();
-    final neu = NeuTheme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-          child: Text('日夜模式', style: Theme.of(context).textTheme.titleSmall),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: NeuSegmentedControl<ThemeModePreference>(
+    final appearance = AppearanceScope.maybeOf(context);
+    final theme = appearance?.themeMode ?? ThemeModePreference.system;
+    final skin = appearance?.activeSkin ?? defaultSkin;
+    final intro = widget.introPolicy ?? IntroPolicy.instance;
+    return _SettingsRows(
+      children: [
+        _PreferenceRow(
+          title: '日夜模式',
+          description: '调整应用、标题栏和系统栏的明暗。',
+          control: NeuSegmentedControl<ThemeModePreference>(
             semanticLabel: '日夜模式',
-            value: appearance.themeMode,
-            segments: const <NeuSegment<ThemeModePreference>>[
+            value: theme,
+            segments: const [
               NeuSegment(value: ThemeModePreference.system, label: '跟随系统'),
               NeuSegment(value: ThemeModePreference.light, label: '日间'),
               NeuSegment(value: ThemeModePreference.dark, label: '夜间'),
             ],
             onChanged: (mode) => _applyAppearance(
               context,
-              () => appearance.setThemeMode(mode),
+              () => appearance?.setThemeMode(mode),
             ),
           ),
         ),
-        const SizedBox(height: 14),
-        _SettingsValueRow(
+        _PreferenceRow(
           title: '当前皮肤',
-          subtitle: '${appearance.activeSkin.name} · 双日夜调板',
-          value: appearance.activeSkin.family == SkinFamily.duo ? '双色' : '单色',
-          icon: Icons.palette_outlined,
-          onTap: _showSkinMarket,
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-          child: Row(
-            children: <Widget>[
-              for (final color in appearance.activeSkin.swatches) ...<Widget>[
-                Container(
-                  width: 18,
-                  height: 18,
-                  decoration: BoxDecoration(
-                    color: color,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: neu.hairlineBorder),
-                  ),
+          description: skin.name,
+          control: Row(children: [
+            for (final color in skin.swatches) ...[
+              Container(
+                width: 20,
+                height: 20,
+                decoration: BoxDecoration(
+                  color: color,
+                  shape: BoxShape.circle,
+                  border:
+                      Border.all(color: NeuTheme.of(context).hairlineBorder),
                 ),
-                const SizedBox(width: 6),
-              ],
-              const Spacer(),
-              NeuButton(
-                label: '更换皮肤',
-                icon: Icons.storefront_outlined,
-                onPressed: _showSkinMarket,
               ),
+              const SizedBox(width: 5),
             ],
-          ),
+            const Spacer(),
+            NeuButton(
+                label: '更换皮肤',
+                icon: Icons.palette_outlined,
+                onPressed: _showSkinMarket),
+          ]),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Text(
-            '滑动与交互动画速度',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-          child: NeuSegmentedControl<MotionSpeed>(
+        _PreferenceRow(
+          title: '滑动与交互动画速度',
+          description: '系统启用减弱动画时会自动简化动效。',
+          control: NeuSegmentedControl<MotionSpeed>(
             semanticLabel: '动画速度',
-            value: appearance.motionSpeed,
-            segments: <NeuSegment<MotionSpeed>>[
+            value: appearance?.motionSpeed ?? MotionSpeed.balanced,
+            segments: [
               for (final speed in MotionSpeed.values)
                 NeuSegment(value: speed, label: speed.label),
             ],
-            onChanged: appearance.setMotionSpeed,
+            onChanged: (speed) => appearance?.setMotionSpeed(speed),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-          child: Row(
-            children: <Widget>[
-              Icon(Icons.devices_rounded, size: 18, color: neu.textSecondary),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Windows 标题栏与 Android 系统栏会自动同步当前日夜模式；系统开启减弱动画时自动降级。',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ),
-            ],
+        ListenableBuilder(
+          listenable: intro,
+          builder: (context, _) => _PreferenceRow(
+            title: '开场动画',
+            description: switch (intro.mode) {
+              IntroPlayback.never => '启动时直接进入工作台。',
+              IntroPlayback.always => '每次启动时播放约 3 秒，可跳过。',
+              IntroPlayback.firstFive => intro.remaining == 0
+                  ? '本机已启动至少 5 次，之后将直接进入工作台。'
+                  : '仅在本机前 5 次启动时播放，还剩 ${intro.remaining} 次。',
+            },
+            control: NeuSegmentedControl<IntroPlayback>(
+              semanticLabel: '开场动画播放频率',
+              enabled: !intro.saving,
+              value: intro.mode,
+              segments: const [
+                NeuSegment(value: IntroPlayback.firstFive, label: '前 5 次'),
+                NeuSegment(value: IntroPlayback.never, label: '不播放'),
+                NeuSegment(value: IntroPlayback.always, label: '每次播放'),
+              ],
+              onChanged: (mode) async {
+                try {
+                  await intro.setMode(mode);
+                } catch (error) {
+                  if (context.mounted) {
+                    NeuToast.error(context, '未能保存开场动画设置，请检查本机存储权限。');
+                  }
+                }
+              },
+            ),
           ),
         ),
       ],
     );
   }
 
-  _SettingsSection _desktopSection = _SettingsSection.general;
+  SettingsSection _selected = SettingsSection.general;
+  SettingsSection get _desktopSection => widget.initialSection ?? _selected;
 
   RoleMode _roleMode = RoleMode.dual;
   bool _autoReconnect = true;
   bool _autostartServer = true;
+  DualStackStatus? _dualStack;
+  bool _savingStack = false;
   bool _bitRotAutoScrub = true;
   bool _scrubbing = false;
   bool _debugMode = false;
@@ -231,6 +256,10 @@ class _SettingsScreenState extends State<SettingsScreen>
       loadItem('自动重连', () async {
         final autoRec = await widget.bridge.getAutoReconnect();
         if (mounted) setState(() => _autoReconnect = autoRec);
+      }),
+      loadItem('IPv6 直连', () async {
+        final status = await widget.bridge.getDualStack();
+        if (mounted) setState(() => _dualStack = status);
       }),
       loadItem('自动启动服务', () async {
         final autostart = await widget.bridge.getAutostartServer();
@@ -305,19 +334,44 @@ class _SettingsScreenState extends State<SettingsScreen>
       context: context,
       builder: (ctx) => NeuDialog(
         title: '节点运行模式',
-        subtitle: '决定本机作为备份端、存储端还是双端同时运行',
-        maxWidth: 380,
+        subtitle: '切换时会同步调整本机服务与备份任务。',
+        maxWidth: 480,
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            for (final mode in RoleMode.values)
+          children: [
+            for (final mode in RoleMode.values) ...[
+              Divider(height: 1, color: neu.dividerSubtle),
               ListTile(
-                title: Text(mode.label),
-                trailing: mode == _roleMode
-                    ? Icon(Icons.check_rounded, color: neu.accent)
-                    : null,
+                selected: mode == _roleMode,
+                selectedTileColor: neu.accentSoft,
+                selectedColor: neu.accent,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                leading: Icon(
+                    switch (mode) {
+                      RoleMode.clientOnly => Icons.cloud_upload_outlined,
+                      RoleMode.serverOnly => Icons.dns_outlined,
+                      RoleMode.dual => Icons.sync_alt_rounded,
+                    },
+                    size: 20),
+                title:
+                    Text(mode.label, style: Theme.of(ctx).textTheme.titleSmall),
+                subtitle: Text(
+                    switch (mode) {
+                      RoleMode.clientOnly => '向其他设备备份，停止本机存储服务。',
+                      RoleMode.serverOnly => '接收其他设备的备份，暂停主动同步。',
+                      RoleMode.dual => '既能主动备份，也能接收其他设备的数据。',
+                    },
+                    style: Theme.of(ctx).textTheme.bodySmall),
+                trailing: Icon(
+                    mode == _roleMode
+                        ? Icons.check_circle_rounded
+                        : Icons.radio_button_unchecked_rounded,
+                    size: 18,
+                    color: mode == _roleMode ? neu.accent : neu.slateMuted),
                 onTap: () => Navigator.of(ctx).pop(mode),
               ),
+            ],
           ],
         ),
       ),
@@ -338,35 +392,60 @@ class _SettingsScreenState extends State<SettingsScreen>
     final ctrl = TextEditingController(
       text: _policy.maxKbps > 0 ? '${_policy.maxKbps}' : '',
     );
+    void save(BuildContext ctx) {
+      final raw = ctrl.text.trim();
+      final value = raw.isEmpty ? 0 : int.tryParse(raw);
+      if (value == null || value < 0 || value > 0xffffffff) {
+        NeuToast.warning(ctx, '请输入有效的非负整数');
+        return;
+      }
+      Navigator.of(ctx).pop(value);
+    }
+
     final saved = await showNeuDialog<int>(
       context: context,
       builder: (ctx) => NeuDialog(
-        title: '上传限速 (KB/s)',
-        subtitle: '留空或填 0 表示不限速',
-        maxWidth: 360,
-        actions: <Widget>[
+        title: '上传限速',
+        subtitle: '所有备份任务共用此带宽。留空或输入 0 可取消限制。',
+        maxWidth: 450,
+        actions: [
           NeuButton(label: '取消', onPressed: () => Navigator.of(ctx).pop()),
           NeuButton(
-            label: '确定',
-            tone: NeuButtonTone.primary,
-            onPressed: () {
-              final v = int.tryParse(ctrl.text.trim()) ?? 0;
-              Navigator.of(ctx).pop(v < 0 ? 0 : v);
-            },
-          ),
+              label: '应用限速',
+              tone: NeuButtonTone.primary,
+              onPressed: () => save(ctx)),
         ],
-        child: NeuInsetField(
-          controller: ctrl,
-          hint: '例如 10240（约 10 MB/s）',
-          keyboardType: TextInputType.number,
-          prefixIcon: Icons.speed_rounded,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            NeuInsetField(
+              controller: ctrl,
+              hint: '不限速',
+              keyboardType: TextInputType.number,
+              prefixIcon: Icons.speed_rounded,
+              suffixWidget: const Padding(
+                padding: EdgeInsets.only(right: 8),
+                child: Center(widthFactor: 1, child: Text('KB/s')),
+              ),
+              onSubmitted: (_) => save(ctx),
+            ),
+            const SizedBox(height: 10),
+            Wrap(spacing: 8, children: [
+              for (final size in [0, 1, 5, 10])
+                TextButton(
+                  onPressed: () =>
+                      ctrl.text = size == 0 ? '' : (size * 1024).toString(),
+                  child: Text(size == 0 ? '不限速' : '$size MB/s'),
+                ),
+            ]),
+          ],
         ),
       ),
     );
     unawaited(
         Future<void>.delayed(const Duration(milliseconds: 350), ctrl.dispose));
     if (saved == null || !mounted) return;
-    await _savePolicyImmediate(
+    final applied = await _savePolicyImmediate(
       PowerNetworkPolicyModel(
         wifiOnly: _policy.wifiOnly,
         allowedSsids: _policy.allowedSsids,
@@ -374,7 +453,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         maxKbps: saved,
       ),
     );
-    if (mounted) {
+    if (mounted && applied) {
       NeuToast.success(
         context,
         saved == 0 ? '已取消上传限速' : '已设置上传限速为 $saved KB/s',
@@ -388,12 +467,39 @@ class _SettingsScreenState extends State<SettingsScreen>
     final fallbackCtrl =
         TextEditingController(text: _storageConfig?.fallbackDir ?? '');
 
+    Widget directory(
+        BuildContext ctx, TextEditingController controller, String label) {
+      return NeuInsetField(
+        controller: controller,
+        label: label,
+        hint: '输入或选择文件夹',
+        prefixIcon: Icons.folder_outlined,
+        suffixWidget: IconButton(
+          tooltip: '浏览$label',
+          icon: const Icon(Icons.folder_open_rounded, size: 20),
+          onPressed: () async {
+            try {
+              final path =
+                  await widget.bridge.pickDirectory(description: '选择$label');
+              if (ctx.mounted && path != null && path.isNotEmpty) {
+                controller.text = path;
+              }
+            } catch (error) {
+              if (ctx.mounted) {
+                NeuToast.error(ctx, LanVaultBridge.formatUserError(error));
+              }
+            }
+          },
+        ),
+      );
+    }
+
     final saved = await showNeuDialog<bool>(
       context: context,
       builder: (ctx) => NeuDialog(
         title: '主 / 备异盘存储目录',
-        subtitle: '主盘空间不足时自动切入备用目录写入',
-        maxWidth: 460,
+        subtitle: '主盘空间不足时，新的备份会写入备用目录。',
+        maxWidth: 520,
         actions: <Widget>[
           NeuButton(label: '取消', onPressed: () => Navigator.of(ctx).pop(false)),
           NeuButton(
@@ -422,59 +528,13 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
         ],
         child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                Expanded(
-                  child: NeuInsetField(
-                    controller: primaryCtrl,
-                    label: '主存储目录',
-                    hint: '选择主磁盘目录',
-                    prefixIcon: Icons.folder_outlined,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                NeuButton(
-                  label: '浏览',
-                  onPressed: () async {
-                    final p = await widget.bridge.pickDirectory(
-                      description: '选择主存储目录',
-                    );
-                    if (ctx.mounted && p != null && p.isNotEmpty) {
-                      primaryCtrl.text = p;
-                    }
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                Expanded(
-                  child: NeuInsetField(
-                    controller: fallbackCtrl,
-                    label: '备用目录（可选，建议不同磁盘）',
-                    hint: '选择备用磁盘目录',
-                    prefixIcon: Icons.folder_copy_outlined,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                NeuButton(
-                  label: '浏览',
-                  onPressed: () async {
-                    final p = await widget.bridge.pickDirectory(
-                      description: '选择备用存储目录',
-                    );
-                    if (ctx.mounted && p != null && p.isNotEmpty) {
-                      fallbackCtrl.text = p;
-                    }
-                  },
-                ),
-              ],
-            ),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            directory(ctx, primaryCtrl, '主存储目录'),
+            const SizedBox(height: 16),
+            directory(ctx, fallbackCtrl, '备用目录（可选）'),
+            const SizedBox(height: 8),
+            Text('建议选择另一块物理磁盘。', style: Theme.of(ctx).textTheme.bodySmall),
           ],
         ),
       ),
@@ -494,7 +554,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         context: context,
         builder: (ctx) => NeuDialog(
           title: '关闭 Web 访问密码',
-          subtitle: '会立即停止本机存储服务，并清除已留档的密码；再次启动需要重新设置。',
+          subtitle: '将停止本机存储服务并清除已保存的密码。',
           maxWidth: 420,
           actions: <Widget>[
             NeuButton(
@@ -505,7 +565,15 @@ class _SettingsScreenState extends State<SettingsScreen>
               onPressed: () => Navigator.of(ctx).pop(true),
             ),
           ],
-          child: const SizedBox.shrink(),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.warning_amber_rounded,
+                  color: NeuTheme.of(ctx).warning, size: 18),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('当前连接会中断，再次启动时需要重新设置密码。')),
+            ],
+          ),
         ),
       );
       if (confirmed != true || !mounted) return;
@@ -529,9 +597,9 @@ class _SettingsScreenState extends State<SettingsScreen>
     final confirmed = await showNeuDialog<String>(
       context: context,
       builder: (ctx) => NeuDialog(
-        title: '设置 Web 远程访问密码',
-        subtitle: '开启后，通过浏览器访问本机 Web 管理页需输入此密码（至少 8 位）',
-        maxWidth: 400,
+        title: '设置 Web 访问密码',
+        subtitle: '此密码用于本机及私有网络中的浏览器登录。',
+        maxWidth: 460,
         actions: <Widget>[
           NeuButton(label: '取消', onPressed: () => Navigator.of(ctx).pop()),
           NeuButton(
@@ -549,7 +617,8 @@ class _SettingsScreenState extends State<SettingsScreen>
         ],
         child: NeuInsetField(
           controller: pwdCtrl,
-          hint: '请输入至少 8 位密码',
+          label: '管理密码',
+          hint: '至少 8 位字符',
           obscureText: true,
           prefixIcon: Icons.lock_outline_rounded,
         ),
@@ -608,8 +677,8 @@ class _SettingsScreenState extends State<SettingsScreen>
       builder: (ctx) => StatefulBuilder(
         builder: (context, setDialogState) => NeuDialog(
           title: '主密钥加密备份',
-          subtitle: '输入至少 12 位高强度口令导出密钥备份，换机时可用于离线恢复数据',
-          maxWidth: 420,
+          subtitle: '使用独立口令加密导出，换机时可离线恢复数据。',
+          maxWidth: 480,
           actions: <Widget>[
             NeuButton(
               label: '取消',
@@ -652,11 +721,20 @@ class _SettingsScreenState extends State<SettingsScreen>
                     },
             ),
           ],
-          child: NeuInsetField(
-            controller: ctrl,
-            hint: '请输入至少 12 位高强度口令',
-            obscureText: true,
-            prefixIcon: Icons.vpn_key_outlined,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              NeuInsetField(
+                controller: ctrl,
+                label: '备份口令',
+                hint: '至少 12 位字符',
+                obscureText: true,
+                prefixIcon: Icons.vpn_key_outlined,
+              ),
+              const SizedBox(height: 12),
+              Text('加密后的内容将复制到剪贴板。请将备份与口令分开保存。',
+                  style: Theme.of(context).textTheme.bodySmall),
+            ],
           ),
         ),
       ),
@@ -667,6 +745,10 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   Future<void> _restartServer() async {
     if (_restarting) return;
+    if (!await confirmDestructive(context, title: '重启后台服务？',
+        body: '当前连接会暂时中断，服务将按最近保存的配置启动。', confirmLabel: '重启', danger: false) || !mounted) {
+      return;
+    }
     setState(() => _restarting = true);
     try {
       final ok = await widget.bridge.executeGracefulRestart();
@@ -701,139 +783,115 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Future<void> _openAllowedWifiDialog() async {
-    final selected = List<String>.from(_policy.allowedSsids);
-    var discovered = <String>[];
+    final selected = _policy.allowedSsids.toSet();
+    final manual = TextEditingController();
+    final discovered = <String>{};
     var scanning = false;
-    final manualCtrl = TextEditingController();
-
-    await showNeuDialog<void>(
+    final result = await showNeuDialog<List<String>>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (context, setDialogState) {
+          void add() {
+            final name = manual.text.trim();
+            if (name.isEmpty) return;
+            setDialogState(() {
+              selected.add(name);
+              manual.clear();
+            });
+          }
+
+          Future<void> scan() async {
+            setDialogState(() => scanning = true);
+            try {
+              final snap = await SystemEnvHelper.scanNetworks();
+              if (!context.mounted) return;
+              setDialogState(() {
+                discovered
+                  ..clear()
+                  ..addAll({
+                    if (snap.currentSsid?.isNotEmpty == true) snap.currentSsid!,
+                    ...snap.availableSsids.where((ssid) => ssid.isNotEmpty),
+                  });
+              });
+              if (discovered.isEmpty) {
+                NeuToast.info(context, '未发现可用网络，请手动输入名称。');
+              }
+            } catch (error) {
+              if (context.mounted) {
+                NeuToast.error(context, LanVaultBridge.formatUserError(error));
+              }
+            } finally {
+              if (context.mounted) setDialogState(() => scanning = false);
+            }
+          }
+
+          final names = {...selected, ...discovered};
           return NeuDialog(
             title: '允许同步的家庭 Wi-Fi',
-            subtitle: '留空表示不限制网络（包含网线与任意 Wi-Fi）',
-            maxWidth: 440,
-            actions: <Widget>[
+            subtitle: '未选择网络时，不限制 Wi-Fi 名称。',
+            maxWidth: 480,
+            actions: [
               NeuButton(
                 label: '清空限制',
-                onPressed: () {
-                  selected.clear();
-                  unawaited(_savePolicyImmediate(PowerNetworkPolicyModel(
-                    wifiOnly: _policy.wifiOnly,
-                    allowedSsids: const <String>[],
-                    requireCharging: _policy.requireCharging,
-                    maxKbps: _policy.maxKbps,
-                  )));
-                  Navigator.of(ctx).pop();
-                  NeuToast.info(this.context, '已恢复不限制同步网络');
-                },
+                onPressed: selected.isEmpty
+                    ? null
+                    : () => Navigator.of(ctx).pop(<String>[]),
               ),
               NeuButton(
                 label: '完成',
                 tone: NeuButtonTone.primary,
-                onPressed: () {
-                  unawaited(_savePolicyImmediate(PowerNetworkPolicyModel(
-                    wifiOnly: _policy.wifiOnly,
-                    allowedSsids: List<String>.from(selected),
-                    requireCharging: _policy.requireCharging,
-                    maxKbps: _policy.maxKbps,
-                  )));
-                  Navigator.of(ctx).pop();
-                  NeuToast.success(this.context, '家庭网络列表已生效');
-                },
+                onPressed: () => Navigator.of(ctx).pop(selected.toList()),
               ),
             ],
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: NeuInsetField(
-                        controller: manualCtrl,
-                        hint: '输入 Wi-Fi 名称后添加',
-                        prefixIcon: Icons.wifi_rounded,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    NeuButton(
-                      label: '添加',
-                      onPressed: () {
-                        final name = manualCtrl.text.trim();
-                        if (name.isNotEmpty && !selected.contains(name)) {
-                          setDialogState(() {
-                            selected.add(name);
-                            manualCtrl.clear();
-                          });
-                        }
-                      },
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                NeuButton(
-                  label: scanning ? '正在扫描周边 Wi-Fi…' : '扫描周边 Wi-Fi',
-                  icon: Icons.radar_rounded,
-                  loading: scanning,
-                  expanded: true,
-                  onPressed: scanning
-                      ? null
-                      : () async {
-                          setDialogState(() => scanning = true);
-                          try {
-                            final snap = await SystemEnvHelper.scanNetworks();
-                            final found = <String>{
-                              if (snap.currentSsid != null &&
-                                  snap.currentSsid!.isNotEmpty)
-                                snap.currentSsid!,
-                              ...snap.availableSsids,
-                            }.toList(growable: false);
-                            if (ctx.mounted) {
-                              setDialogState(() {
-                                discovered = found;
-                                scanning = false;
-                              });
-                            }
-                          } catch (_) {
-                            setDialogState(() => scanning = false);
-                          }
-                        },
-                ),
-                if (discovered.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: <Widget>[
-                      for (final ssid in discovered)
-                        ActionChip(
-                          label: Text(ssid),
-                          onPressed: () {
-                            if (!selected.contains(ssid)) {
-                              setDialogState(() => selected.add(ssid));
-                            }
-                          },
-                        ),
-                    ],
+              children: [
+                NeuInsetField(
+                  controller: manual,
+                  hint: '输入 Wi-Fi 名称',
+                  prefixIcon: Icons.wifi_rounded,
+                  onSubmitted: (_) => add(),
+                  suffixWidget: IconButton(
+                    onPressed: add,
+                    tooltip: '添加网络',
+                    icon: const Icon(Icons.add_rounded),
                   ),
-                ],
-                if (selected.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: <Widget>[
-                      for (final ssid in selected)
-                        InputChip(
-                          label: Text(ssid),
-                          onDeleted: () =>
-                              setDialogState(() => selected.remove(ssid)),
-                        ),
-                    ],
+                ),
+                const SizedBox(height: 12),
+                Row(children: [
+                  Expanded(
+                      child: Text('已选 ${selected.length} 个网络',
+                          style: Theme.of(context).textTheme.labelMedium)),
+                  TextButton.icon(
+                      onPressed: scanning ? null : scan,
+                      icon: const Icon(Icons.radar_rounded, size: 16),
+                      label: Text(scanning ? '扫描中…' : '扫描附近网络')),
+                ]),
+                if (names.isNotEmpty)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: ListView(
+                      shrinkWrap: true,
+                      primary: false,
+                      children: [
+                        for (final ssid in names)
+                          CheckboxListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(ssid,
+                                maxLines: 2, overflow: TextOverflow.ellipsis),
+                            value: selected.contains(ssid),
+                            onChanged: (checked) => setDialogState(() {
+                              if (checked == true) {
+                                selected.add(ssid);
+                              } else {
+                                selected.remove(ssid);
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
                   ),
-                ],
               ],
             ),
           );
@@ -841,59 +899,139 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
     unawaited(Future<void>.delayed(
-        const Duration(milliseconds: 350), manualCtrl.dispose));
+        const Duration(milliseconds: 350), manual.dispose));
+    if (!mounted || result == null) return;
+    final applied = await _savePolicyImmediate(PowerNetworkPolicyModel(
+      wifiOnly: _policy.wifiOnly,
+      allowedSsids: result,
+      requireCharging: _policy.requireCharging,
+      maxKbps: _policy.maxKbps,
+    ));
+    if (mounted && applied) {
+      NeuToast.success(
+          context, result.isEmpty ? '已清空 Wi-Fi 名称限制' : '家庭网络列表已生效');
+    }
   }
 
   Future<void> _openDebugLogsDialog() async {
-    var logs = await widget.bridge.getDebugLogs(limit: 80);
+    List<DebugLogEntryModel> logs;
+    try {
+      logs = await widget.bridge.getDebugLogs(limit: 80);
+    } catch (error) {
+      if (mounted) {
+        NeuToast.error(context, LanVaultBridge.formatUserError(error));
+      }
+      return;
+    }
     if (!mounted) return;
+    var alertsOnly = false;
     await showNeuDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) => NeuDialog(
-          title: '运行与调试日志',
-          subtitle: '最近 ${logs.length} 条记录',
-          maxWidth: 560,
-          actions: <Widget>[
-            NeuButton(
-              label: '清空日志',
-              tone: NeuButtonTone.danger,
-              onPressed: () async {
-                await widget.bridge.clearDebugLogs();
-                if (ctx.mounted) {
-                  setDialogState(() => logs = const <DebugLogEntryModel>[]);
-                }
-                if (mounted) {
-                  NeuToast.info(this.context, '调试日志已清空');
-                }
-              },
-            ),
-            NeuButton(
-              label: '关闭',
-              tone: NeuButtonTone.primary,
-              onPressed: () => Navigator.of(ctx).pop(),
-            ),
-          ],
-          child: SizedBox(
-            height: 300,
-            child: logs.isEmpty
-                ? const Center(child: Text('暂无调试日志记录'))
-                : ListView.separated(
-                    itemCount: logs.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (_, idx) {
-                      final e = logs[idx];
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        child: Text(
-                          '[${e.level}] ${e.source}: ${e.message}',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      );
-                    },
-                  ),
-          ),
-        ),
+        builder: (context, setDialogState) {
+          final neu = NeuTheme.of(context);
+          final text = Theme.of(context).textTheme;
+          final visible = alertsOnly
+              ? logs
+                  .where((e) => const {'WARN', 'WARNING', 'ERROR', 'FATAL'}
+                      .contains(e.level.toUpperCase()))
+                  .toList()
+              : logs;
+          return NeuDialog(
+            title: '运行与调试日志',
+            subtitle: '最近 ${logs.length} 条记录',
+            maxWidth: 640,
+            actions: [
+              NeuButton(
+                label: '清空日志',
+                tone: NeuButtonTone.danger,
+                onPressed: logs.isEmpty
+                    ? null
+                    : () async {
+                        try {
+                          if (!await confirmDestructive(ctx, title: '清空全部日志？',
+                            body: '所有级别的调试日志都将被删除，无法恢复。', confirmLabel: '清空日志') || !ctx.mounted) {
+                            return;
+                          }
+                          await widget.bridge.clearDebugLogs();
+                          if (ctx.mounted) {
+                            setDialogState(() => logs = const []);
+                          }
+                        } catch (error) {
+                          if (context.mounted) {
+                            NeuToast.error(
+                                context, LanVaultBridge.formatUserError(error));
+                          }
+                        }
+                      },
+              ),
+              NeuButton(
+                  label: '关闭',
+                  tone: NeuButtonTone.primary,
+                  onPressed: () => Navigator.of(ctx).pop()),
+            ],
+            child: Column(children: [
+              NeuSegmentedControl<bool>(
+                semanticLabel: '日志级别',
+                value: alertsOnly,
+                segments: const [
+                  NeuSegment(value: false, label: '全部记录'),
+                  NeuSegment(value: true, label: '警告与错误'),
+                ],
+                onChanged: (value) => setDialogState(() => alertsOnly = value),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                height: (MediaQuery.sizeOf(context).height * .42)
+                    .clamp(180, 400)
+                    .toDouble(),
+                child: visible.isEmpty
+                    ? Center(child: Text(alertsOnly ? '暂无警告与错误' : '暂无调试日志记录'))
+                    : ListView.separated(
+                        key: ValueKey(alertsOnly),
+                        primary: false,
+                        itemCount: visible.length,
+                        separatorBuilder: (_, __) =>
+                            Divider(height: 1, color: neu.dividerSubtle),
+                        itemBuilder: (_, i) {
+                          final entry = visible[i];
+                          final time = DateTime.fromMillisecondsSinceEpoch(
+                              entry.timestampMs);
+                          final color = switch (entry.level.toUpperCase()) {
+                            'WARN' || 'WARNING' => neu.warning,
+                            'ERROR' || 'FATAL' => neu.danger,
+                            _ => neu.textSecondary,
+                          };
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(children: [
+                                    Text(entry.level,
+                                        style: text.labelSmall
+                                            ?.copyWith(color: color)),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                        child: Text(entry.source,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: text.labelMedium)),
+                                    const SizedBox(width: 8),
+                                    Text(time.toString().substring(11, 19),
+                                        style: text.bodySmall),
+                                  ]),
+                                  const SizedBox(height: 4),
+                                  SelectableText(entry.message,
+                                      style: text.bodyMedium),
+                                ]),
+                          );
+                        },
+                      ),
+              ),
+            ]),
+          );
+        },
       ),
     );
   }
@@ -902,113 +1040,99 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
     final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
+    final section = _desktopSection;
 
-    if (!isWide) {
-      // 手机端：对标参考图，单一纵向分组白卡列表，零顶部两排药丸
+    if (!isWide && widget.initialSection == null) {
       return SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 6, 16, 28),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            if (_loadFailures.isNotEmpty) _buildLoadFailureBanner(),
-            _buildSectionHeader(context, '常规与节点'),
-            _buildGeneralGroup(context),
-            _buildSectionHeader(context, '外观与动效'),
-            _SettingsGroupCard(
-                children: <Widget>[_buildAppearanceGroup(context)]),
-            _buildSectionHeader(context, '备份与容灾'),
-            _buildBackupGroup(context),
-            _buildSectionHeader(context, 'Web 访问与安全'),
-            _buildWebSecurityGroup(context),
-            if (Platform.isAndroid) ...<Widget>[
-              _buildSectionHeader(context, '权限与后台保活'),
-              _buildAndroidPermissionsGroup(context),
-            ],
-            _buildSectionHeader(context, '服务与诊断'),
-            _buildServiceDiagGroup(context),
-            _buildSectionHeader(context, '关于'),
-            _buildAboutGroup(context),
+        padding: const EdgeInsets.fromLTRB(20, 6, 20, 32),
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (_loadFailures.isNotEmpty) _buildLoadFailureBanner(),
+          for (final entry in SettingsSection.values) ...[
+            _mobileHeader(context, entry.label, entry.icon),
+            _sectionBody(entry),
           ],
-        ),
+        ]),
       );
     }
 
-    // 桌面端：左侧分类栏与右侧详情面板共用同一条顶线。
-    final desktopBody = Row(
+    return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        SizedBox(
-          width: 204,
-          child: Container(
+      children: [
+        if (widget.initialSection == null)
+          Container(
             key: const ValueKey<String>('settings-rail'),
-            padding: const EdgeInsets.all(8),
+            width: 196,
+            padding: const EdgeInsets.fromLTRB(12, 20, 12, 16),
             decoration: BoxDecoration(
               color: neu.surface,
-              borderRadius: const BorderRadius.all(Radius.circular(16)),
-              border: Border.all(color: neu.hairlineBorder),
-              boxShadow: neu.extrudedShadows,
+              border: Border(right: BorderSide(color: neu.dividerSubtle)),
             ),
             child: SingleChildScrollView(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  for (final entry
-                      in const <(_SettingsSection, String, IconData)>[
-                    (_SettingsSection.general, '常规与节点', Icons.tune_rounded),
-                    (
-                      _SettingsSection.appearance,
-                      '外观与动效',
-                      Icons.palette_outlined
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+                    child: ExcludeFocus(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          '设置',
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                      ),
                     ),
-                    (
-                      _SettingsSection.backup,
-                      '备份与容灾',
-                      Icons.cloud_sync_outlined
-                    ),
-                    (
-                      _SettingsSection.webSecurity,
-                      'Web 访问与安全',
-                      Icons.shield_outlined
-                    ),
-                    (_SettingsSection.serviceDiag, '服务与诊断', Icons.dns_outlined),
-                    (_SettingsSection.about, '关于', Icons.info_outline_rounded),
-                  ]) ...<Widget>[
+                  ),
+                  for (final entry in SettingsSection.values) ...[
                     NavRailItem(
-                      label: entry.$2,
-                      icon: entry.$3,
-                      selectedIcon: entry.$3,
-                      selected: _desktopSection == entry.$1,
-                      onTap: () => setState(() => _desktopSection = entry.$1),
+                      label: entry.label,
+                      icon: entry.icon,
+                      selectedIcon: entry.icon,
+                      svgGlyph: entry.glyph,
+                      selected: section == entry,
+                      onTap: () {
+                        setState(() => _selected = entry);
+                        widget.onSectionChanged?.call(entry);
+                      },
                     ),
-                    if (entry.$1 != _SettingsSection.about)
-                      const SizedBox(height: 4),
+                    const SizedBox(height: 3),
                   ],
                 ],
               ),
             ),
           ),
-        ),
-        const SizedBox(width: NeuSpace.md),
         Expanded(
           child: Container(
             key: const ValueKey<String>('settings-detail-panel'),
-            padding: const EdgeInsets.fromLTRB(20, 12, 18, 20),
-            decoration: BoxDecoration(
-              color: neu.surface,
-              borderRadius: const BorderRadius.all(Radius.circular(18)),
-              border: Border.all(color: neu.hairlineBorder),
-              boxShadow: neu.extrudedShadows,
-            ),
+            decoration: BoxDecoration(color: neu.surface),
             child: SingleChildScrollView(
+              key: ValueKey(section),
+              padding: EdgeInsets.symmetric(
+                  horizontal: WorkspaceSpacing.page(context),
+                  vertical: WorkspaceSpacing.sectionGap),
               child: Align(
                 alignment: Alignment.topLeft,
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 720),
+                  constraints: const BoxConstraints(maxWidth: 840),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
+                    children: [
                       if (_loadFailures.isNotEmpty) _buildLoadFailureBanner(),
-                      _buildDesktopSectionBody(context),
+                      Text(section.label,
+                          style: Theme.of(context)
+                              .textTheme
+                              .headlineSmall
+                              ?.copyWith(fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 6),
+                      Text(section.description,
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodyMedium
+                              ?.copyWith(color: neu.textSecondary)),
+                      const SizedBox(height: 22),
+                      Divider(height: 1, color: neu.dividerSubtle),
+                      _sectionBody(section),
                     ],
                   ),
                 ),
@@ -1018,72 +1142,39 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
       ],
     );
-
-    return Padding(
-      padding: const EdgeInsets.all(NeuSpace.lg),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text(
-            '设置',
-            style: Theme.of(context)
-                .textTheme
-                .headlineSmall
-                ?.copyWith(fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: NeuSpace.md),
-          Expanded(child: desktopBody),
-        ],
-      ),
-    );
   }
 
-  Widget _buildDesktopSectionBody(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        switch (_desktopSection) {
-          _SettingsSection.general =>
-            _buildSectionHeader(context, '常规与节点', topPadding: 0),
-          _SettingsSection.appearance =>
-            _buildSectionHeader(context, '外观与动效', topPadding: 0),
-          _SettingsSection.backup =>
-            _buildSectionHeader(context, '备份与容灾', topPadding: 0),
-          _SettingsSection.webSecurity =>
-            _buildSectionHeader(context, 'Web 访问与安全', topPadding: 0),
-          _SettingsSection.serviceDiag =>
-            _buildSectionHeader(context, '服务与诊断', topPadding: 0),
-          _SettingsSection.about =>
-            _buildSectionHeader(context, '关于', topPadding: 0),
-        },
-        switch (_desktopSection) {
-          _SettingsSection.general => _buildGeneralGroup(context),
-          _SettingsSection.appearance => _SettingsGroupCard(
-              children: <Widget>[_buildAppearanceGroup(context)]),
-          _SettingsSection.backup => _buildBackupGroup(context),
-          _SettingsSection.webSecurity => _buildWebSecurityGroup(context),
-          _SettingsSection.serviceDiag => _buildServiceDiagGroup(context),
-          _SettingsSection.about => _buildAboutGroup(context),
-        },
-      ],
-    );
-  }
+  Widget _sectionBody(SettingsSection section) => switch (section) {
+        SettingsSection.general => _buildGeneralGroup(context),
+        SettingsSection.appearance => _buildAppearanceGroup(context),
+        SettingsSection.backup => _buildBackupGroup(context),
+        SettingsSection.webSecurity => Column(children: [
+            _buildWebSecurityGroup(context),
+            if (Platform.isAndroid) ...[
+              _mobileHeader(
+                  context, '权限与后台保活', Icons.admin_panel_settings_outlined),
+              _buildAndroidPermissionsGroup(context),
+            ],
+          ]),
+        SettingsSection.serviceDiag => _buildServiceDiagGroup(context),
+        SettingsSection.about => _buildAboutGroup(context),
+      };
 
-  Widget _buildSectionHeader(
-    BuildContext context,
-    String title, {
-    double topPadding = 18,
-  }) {
+  Widget _mobileHeader(BuildContext context, String title, IconData icon) {
     final neu = NeuTheme.of(context);
     return Padding(
-      padding: EdgeInsets.fromLTRB(6, topPadding, 6, 8),
-      child: Text(
-        title,
-        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-              color: neu.isDark ? neu.textPrimary : neu.accent,
-              fontWeight: FontWeight.w700,
-            ),
-      ),
+      padding: const EdgeInsets.only(top: 24),
+      child: Column(children: [
+        Row(children: [
+          Icon(icon, size: 18, color: neu.textSecondary),
+          const SizedBox(width: 8),
+          Expanded(
+              child:
+                  Text(title, style: Theme.of(context).textTheme.titleMedium)),
+        ]),
+        const SizedBox(height: 12),
+        Divider(height: 1, color: neu.dividerSubtle),
+      ]),
     );
   }
 
@@ -1119,46 +1210,67 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Widget _buildGeneralGroup(BuildContext context) {
-    return _SettingsGroupCard(
+    final running = _overview?.serverRunning ?? false;
+    final port = _overview?.serverPort;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _SettingsValueRow(
-          title: '节点运行模式',
-          subtitle: '决定本机作为备份端、存储端或双端运行',
-          value: _roleMode.label,
-          icon: Icons.unfold_more_rounded,
-          onTap: _pickRoleMode,
+        const SizedBox(height: 14),
+        // 分离展示当前实际运行态与下方已保存偏好。
+        WorkspaceStatusBanner(
+          tone: running ? NeuStatusTone.healthy : NeuStatusTone.neutral,
+          title: running ? '当前实际运行：本机服务运行中${port == null ? '' : ' (:$port)'}' : '当前实际运行：本机服务未启动',
+          message: '下方“角色”与“自启动”属于已保存偏好，更改角色后会同步调整服务与同步引擎状态。',
         ),
-        _SettingsSwitchRow(
-          title: '断线自动重连',
-          subtitle: '局域网恢复后自动重连已配对设备',
-          value: _autoReconnect,
-          onChanged: (v) async {
-            final prev = _autoReconnect;
-            setState(() => _autoReconnect = v);
-            try {
-              await widget.bridge.enableAutoReconnect(v);
-            } catch (err) {
-              if (!mounted) return;
-              setState(() => _autoReconnect = prev);
-              NeuToast.error(this.context, LanVaultBridge.formatUserError(err));
-            }
-          },
-        ),
-        _SettingsSwitchRow(
-          title: '随软件自动运行本地存储',
-          subtitle: '启动后后台常驻，无需每次手动开启',
-          value: _autostartServer,
-          onChanged: (v) async {
-            final prev = _autostartServer;
-            setState(() => _autostartServer = v);
-            try {
-              await widget.bridge.setAutostartServer(v);
-            } catch (err) {
-              if (!mounted) return;
-              setState(() => _autostartServer = prev);
-              NeuToast.error(this.context, LanVaultBridge.formatUserError(err));
-            }
-          },
+        const SizedBox(height: 6),
+        _SettingsRows(
+          children: <Widget>[
+            _SettingsValueRow(
+              title: '节点运行模式',
+              subtitle: '决定本机作为备份端、存储端或双端运行',
+              value: _roleMode.label,
+              icon: Icons.unfold_more_rounded,
+              onTap: _pickRoleMode,
+            ),
+            _SettingsSwitchRow(
+              title: '断线自动重连',
+              subtitle: '网络恢复时自动连接已配对设备',
+              value: _autoReconnect,
+              onChanged: (v) async {
+                final prev = _autoReconnect;
+                setState(() => _autoReconnect = v);
+                try {
+                  await widget.bridge.enableAutoReconnect(v);
+                } catch (err) {
+                  if (!mounted) return;
+                  setState(() => _autoReconnect = prev);
+                  NeuToast.error(
+                    this.context,
+                    LanVaultBridge.formatUserError(err),
+                  );
+                }
+              },
+            ),
+            _SettingsSwitchRow(
+              title: '随软件自动运行本地存储',
+              subtitle: '启动后后台常驻，无需每次手动开启',
+              value: _autostartServer,
+              onChanged: (v) async {
+                final prev = _autostartServer;
+                setState(() => _autostartServer = v);
+                try {
+                  await widget.bridge.setAutostartServer(v);
+                } catch (err) {
+                  if (!mounted) return;
+                  setState(() => _autostartServer = prev);
+                  NeuToast.error(
+                    this.context,
+                    LanVaultBridge.formatUserError(err),
+                  );
+                }
+              },
+            ),
+          ],
         ),
       ],
     );
@@ -1170,7 +1282,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         ? _storageConfig!.primaryDir
         : '默认目录';
 
-    return _SettingsGroupCard(
+    return _SettingsRows(
       children: <Widget>[
         if (Platform.isAndroid) ...<Widget>[
           _SettingsSwitchRow(
@@ -1233,7 +1345,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final port = _overview?.serverPort ??
         _lastServerConfig?.port ??
         LanVaultBridge.defaultServerPort;
-    return _SettingsGroupCard(
+    return _SettingsRows(
       children: <Widget>[
         _SettingsValueRow(
           title: '服务端口',
@@ -1243,15 +1355,16 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
         _SettingsSwitchRow(
           title: 'Web 访问密码保护',
-          subtitle: '开启后，通过浏览器连接 Web 管理页需输入密码',
+          subtitle: '在本机或私有网络中通过浏览器登录时验证密码',
           value: _webPasswordEnabled,
           onChanged: (v) => unawaited(_toggleWebPassword(v)),
         ),
         _SettingsSwitchRow(
           title: '数据完整性定期检查',
-          subtitle: '后台定期校验备份数据块并利用副本自愈',
+          subtitle: '保存后台定期校验偏好（不会立即执行校验）；如需马上检查全库请点击右侧按钮',
           value: _bitRotAutoScrub,
           trailing: NeuButton(
+            size: ControlSize.small,
             label: _scrubbing ? '校验中…' : '立即校验',
             icon: Icons.verified_outlined,
             loading: _scrubbing,
@@ -1281,7 +1394,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Widget _buildAndroidPermissionsGroup(BuildContext context) {
-    return _SettingsGroupCard(
+    return _SettingsRows(
       children: <Widget>[
         _SettingsValueRow(
           title: '所有文件访问权限',
@@ -1346,58 +1459,112 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget _buildServiceDiagGroup(BuildContext context) {
     final running = _overview?.serverRunning ?? false;
     final lanIp = _overview?.lanIp ?? '未获取';
+    final stack = _dualStack;
+    final pendingStackRestart =
+        running && stack != null && stack.active != stack.enabled;
 
-    return _SettingsGroupCard(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _SettingsValueRow(
-          title: '本机局域网地址',
-          value: lanIp,
-          icon: Icons.wifi_rounded,
-          onTap: null,
+        const SizedBox(height: 14),
+        // 明确把当前服务实际监听状态与下方偏好设置区分开来。
+        WorkspaceStatusBanner(
+          tone: pendingStackRestart
+              ? NeuStatusTone.warning
+              : (running ? NeuStatusTone.healthy : NeuStatusTone.neutral),
+          title: running
+              ? '当前实际状态：本机服务运行中（$lanIp:${_overview?.serverPort ?? LanVaultBridge.defaultServerPort}）'
+              : '当前实际状态：本机服务未运行',
+          message: pendingStackRestart
+              ? 'IPv6 双栈偏好已修改为「${stack.enabled ? '开启' : '关闭'}」，当前实际监听尚未更新，重启后台服务后生效。'
+              : (stack == null
+                  ? '可在此查看局域网地址、运行链路自检或重启后台服务。'
+                  : '当前 IPv6 实际监听：${stack.active ? '已生效（${stack.ipv6Addresses.length} 个地址）' : '未启用'}；已保存偏好：${stack.enabled ? '开启' : '关闭'}。'),
         ),
-        _SettingsValueRow(
-          title: '重启后台服务',
-          subtitle: running ? '当前运行中，异常时可优雅重启' : '当前未启动，点击尝试拉起',
-          value: _restarting ? '重启中…' : '重启',
-          icon: Icons.restart_alt_rounded,
-          onTap: _restarting ? null : _restartServer,
-        ),
-        _SettingsSwitchRow(
-          title: 'Debug 调试日志',
-          subtitle: '排查问题时开启，记录详细运行日志',
-          value: _debugMode,
-          onChanged: (v) async {
-            final prev = _debugMode;
-            setState(() => _debugMode = v);
-            try {
-              await widget.bridge.setDebugMode(v);
-            } catch (err) {
-              if (!mounted) return;
-              setState(() => _debugMode = prev);
-              NeuToast.error(this.context, LanVaultBridge.formatUserError(err));
-            }
-          },
-        ),
-        _SettingsValueRow(
-          title: '查看调试日志',
-          subtitle: '查看或清空近期运行与探针日志',
-          value: '查看',
-          icon: Icons.chevron_right_rounded,
-          onTap: _openDebugLogsDialog,
-        ),
-        _SettingsValueRow(
-          title: '一键链路自检',
-          subtitle: '检测本地存储、网络端口与服务健康状态',
-          value: _runningDiag ? '检测中…' : '运行',
-          icon: Icons.chevron_right_rounded,
-          onTap: _runningDiag ? null : _runSelfDiag,
+        const SizedBox(height: 6),
+        _SettingsRows(
+          children: <Widget>[
+            _SettingsValueRow(
+              title: '本机局域网地址',
+              value: lanIp,
+              icon: Icons.wifi_rounded,
+              onTap: null,
+            ),
+            if (stack != null)
+              _SettingsSwitchRow(
+                title: 'IPv6 直连偏好',
+                subtitle: pendingStackRestart
+                    ? '已保存偏好，重启后台服务后生效'
+                    : '同时监听 IPv4 和 IPv6。请仅允许可信来源访问服务端口。',
+                value: stack.enabled,
+                onChanged: (enabled) async {
+                  if (_savingStack) return;
+                  _savingStack = true;
+                  try {
+                    final saved = await widget.bridge.setDualStack(enabled);
+                    if (!mounted) return;
+                    setState(() => _dualStack = saved);
+                    NeuToast.info(this.context, '已保存，下次启动后台服务时生效');
+                  } catch (err) {
+                    if (mounted) {
+                      NeuToast.error(
+                        this.context,
+                        LanVaultBridge.formatUserError(err),
+                      );
+                    }
+                  } finally {
+                    _savingStack = false;
+                  }
+                },
+              ),
+            _SettingsValueRow(
+              title: '重启后台服务',
+              subtitle: running ? '当前运行中，重启会暂时中断连接' : '当前未运行，可按最近配置启动',
+              value: _restarting ? '重启中…' : '重启',
+              icon: Icons.restart_alt_rounded,
+              onTap: _restarting ? null : _restartServer,
+            ),
+            _SettingsSwitchRow(
+              title: 'Debug 调试日志',
+              subtitle: '排查问题时开启，记录详细运行日志',
+              value: _debugMode,
+              onChanged: (v) async {
+                final prev = _debugMode;
+                setState(() => _debugMode = v);
+                try {
+                  await widget.bridge.setDebugMode(v);
+                } catch (err) {
+                  if (!mounted) return;
+                  setState(() => _debugMode = prev);
+                  NeuToast.error(
+                    this.context,
+                    LanVaultBridge.formatUserError(err),
+                  );
+                }
+              },
+            ),
+            _SettingsValueRow(
+              title: '查看调试日志',
+              subtitle: '查看或清空近期运行与探针日志',
+              value: '查看',
+              icon: Icons.chevron_right_rounded,
+              onTap: _openDebugLogsDialog,
+            ),
+            _SettingsValueRow(
+              title: '一键链路自检',
+              subtitle: '检测本地存储、网络端口与服务健康状态',
+              value: _runningDiag ? '检测中…' : '运行',
+              icon: Icons.chevron_right_rounded,
+              onTap: _runningDiag ? null : _runSelfDiag,
+            ),
+          ],
         ),
       ],
     );
   }
 
   Widget _buildAboutGroup(BuildContext context) {
-    return _SettingsGroupCard(
+    return _SettingsRows(
       children: <Widget>[
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
@@ -1412,16 +1579,30 @@ class _SettingsScreenState extends State<SettingsScreen>
                     Text(
                       'EveryoneNAS',
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w600,
                           ),
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      'v${LanVaultBridge.appVersion} · 局域网私有云与跨端备份',
+                      'v${LanVaultBridge.appVersion} · 私有云与跨端备份',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ],
                 ),
+              ),
+              NeuButton(
+                size: ControlSize.small,
+                label: '复制版本',
+                onPressed: () async {
+                  await Clipboard.setData(
+                    const ClipboardData(
+                      text: 'EveryoneNAS v${LanVaultBridge.appVersion}',
+                    ),
+                  );
+                  if (context.mounted) {
+                    NeuToast.success(context, '已复制版本信息');
+                  }
+                },
               ),
             ],
           ),
@@ -1443,29 +1624,74 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 }
 
-class _SettingsGroupCard extends StatelessWidget {
-  const _SettingsGroupCard({required this.children});
+class _PreferenceRow extends StatelessWidget {
+  const _PreferenceRow(
+      {required this.title, required this.description, required this.control});
+
+  final String title;
+  final String description;
+  final Widget control;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = _SettingLabel(title: title, subtitle: description);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: LayoutBuilder(builder: (context, constraints) {
+        if (constraints.maxWidth < 590) {
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [label, const SizedBox(height: 12), control]);
+        }
+        return Row(children: [
+          Expanded(child: label),
+          const SizedBox(width: 24),
+          SizedBox(width: 320, child: control),
+        ]);
+      }),
+    );
+  }
+}
+
+class _SettingLabel extends StatelessWidget {
+  const _SettingLabel({required this.title, this.subtitle});
+  final String title;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(title,
+          style: text.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+      if (subtitle?.isNotEmpty == true) ...[
+        const SizedBox(height: 4),
+        Text(subtitle!,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: text.bodySmall
+                ?.copyWith(color: NeuTheme.of(context).textSecondary)),
+      ],
+    ]);
+  }
+}
+
+class _SettingsRows extends StatelessWidget {
+  const _SettingsRows({required this.children});
 
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
-    return NeuCard(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          for (var i = 0; i < children.length; i++) ...<Widget>[
-            children[i],
-            if (i < children.length - 1)
-              Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: Divider(height: 1, color: neu.dividerSubtle),
-              ),
-          ],
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final row in children) ...[
+          row,
+          Divider(height: 1, color: neu.dividerSubtle),
         ],
-      ),
+      ],
     );
   }
 }
@@ -1487,28 +1713,28 @@ class _SettingsSwitchRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 标题 + 开关合并成一个可朗读、可键盘操作的节点（NeuSwitch），
-    // 行内还可能有额外动作按钮（如「立即校验」），所以保留外层 Row。
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: NeuSwitch(
-              title: title,
-              subtitle: subtitle,
-              value: value,
-              onChanged: onChanged,
-              padding: const EdgeInsets.symmetric(vertical: 12),
-            ),
-          ),
-          if (trailing != null) ...<Widget>[
-            const SizedBox(width: 10),
-            trailing!,
-          ],
-        ],
-      ),
+    final toggle = NeuSwitch(
+      title: title,
+      subtitle: subtitle,
+      value: value,
+      onChanged: onChanged,
+      padding: const EdgeInsets.symmetric(vertical: 15),
     );
+    if (trailing == null) return toggle;
+    return LayoutBuilder(builder: (context, constraints) {
+      if (constraints.maxWidth < 450) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          toggle,
+          trailing!,
+          const SizedBox(height: 14),
+        ]);
+      }
+      return Row(children: [
+        Expanded(child: toggle),
+        const SizedBox(width: 14),
+        trailing!,
+      ]);
+    });
   }
 }
 
@@ -1532,50 +1758,26 @@ class _SettingsValueRow extends StatelessWidget {
     final neu = NeuTheme.of(context);
     return InkWell(
       onTap: onTap,
+      hoverColor: neu.hoverSurface,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        padding: const EdgeInsets.symmetric(vertical: 15),
         child: Row(
-          children: <Widget>[
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    title,
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                  ),
-                  if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle!,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: neu.textSecondary,
-                          ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
+          children: [
+            Expanded(child: _SettingLabel(title: title, subtitle: subtitle)),
             const SizedBox(width: 12),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 160),
-              child: Text(
-                value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: neu.textSecondary,
-                      fontWeight: FontWeight.w500,
-                    ),
-              ),
+            Flexible(
+              fit: FlexFit.tight,
+              child: Text(value,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: onTap == null ? neu.textSecondary : neu.accent,
+                      fontWeight: FontWeight.w500)),
             ),
-            if (onTap != null) ...<Widget>[
-              const SizedBox(width: 4),
-              Icon(icon, size: 17, color: neu.textSecondary),
+            if (onTap != null) ...[
+              const SizedBox(width: 6),
+              Icon(icon, size: 16, color: neu.textSecondary),
             ],
           ],
         ),
@@ -1599,133 +1801,94 @@ class _SkinMarketCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
     final palette = skin.paletteFor(neu.brightness);
-    final previewRadius = NeuRadius.concentric(
-      NeuRadius.control,
-      NeuSpace.xs,
-    );
-    final chipRadius = NeuRadius.concentric(
-      NeuRadius.control,
-      NeuSpace.sm,
-      min: NeuSpace.xs,
-    );
     return Semantics(
       button: true,
       selected: selected,
       label: '应用${skin.name}皮肤',
       child: InkWell(
         onTap: onTap,
-        borderRadius:
-            const BorderRadius.all(Radius.circular(NeuRadius.control)),
-        child: AnimatedContainer(
-          duration: NeuMotion.resolveState(context),
-          curve: NeuMotion.resolveStateCurve(context),
-          width: 132,
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: selected ? neu.accentSoft : neu.surface,
-            borderRadius:
-                const BorderRadius.all(Radius.circular(NeuRadius.control)),
-            border: Border.all(
-              color: selected ? neu.accent : neu.hairlineBorder,
-              width: selected ? 2 : 1,
-            ),
-          ),
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox(
+          width: 128,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Stack(
-                children: <Widget>[
-                  Container(
-                    height: 44,
-                    clipBehavior: Clip.antiAlias,
-                    decoration: BoxDecoration(
-                      color: palette.canvas,
-                      borderRadius: BorderRadius.circular(previewRadius),
-                      border: Border.all(color: palette.hairlineBorder),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Container(width: 18, color: palette.chromeSurface),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.all(NeuSpace.xs),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                                Container(
-                                  height: 9,
-                                  decoration: BoxDecoration(
-                                    color: palette.surface,
-                                    borderRadius:
-                                        BorderRadius.circular(chipRadius),
-                                    border: Border.all(
-                                      color: palette.hairlineBorder,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: NeuSpace.xs),
-                                Row(
-                                  children: <Widget>[
-                                    Expanded(
-                                      child: Container(
-                                        height: 11,
-                                        decoration: BoxDecoration(
-                                          color: palette.surface,
-                                          borderRadius:
-                                              BorderRadius.circular(chipRadius),
-                                          border: Border.all(
-                                            color: palette.hairlineBorder,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: NeuSpace.xs),
-                                    Container(
-                                      width: 14,
-                                      height: 11,
-                                      decoration: BoxDecoration(
-                                        color: palette.accent,
-                                        borderRadius: BorderRadius.circular(
-                                          chipRadius,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AnimatedContainer(
+                duration: NeuMotion.resolveState(context),
+                height: 66,
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  color: palette.surface,
+                  border: Border.all(
+                      color: selected ? neu.accent : neu.hairlineBorder,
+                      width: selected ? 2 : 1),
+                ),
+                child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Container(
+                        color: palette.chromeSurface,
+                        width: 28,
+                        padding: const EdgeInsets.fromLTRB(4, 9, 4, 0),
+                        child: Column(children: [
+                          for (var i = 0; i < 4; i++)
+                            Container(
+                              height: i == 0 ? 6 : 3,
+                              color: i == 0
+                                  ? palette.accent
+                                  : palette.textSecondary
+                                      .withValues(alpha: .18),
+                              margin: const EdgeInsets.only(bottom: 6),
                             ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (selected)
-                    Positioned(
-                      top: NeuSpace.xs,
-                      right: NeuSpace.xs,
-                      child: Container(
-                        padding: const EdgeInsets.all(1),
-                        decoration: BoxDecoration(
-                          color: palette.surface.withValues(alpha: 0.9),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          Icons.check_circle_rounded,
-                          size: 14,
-                          color: neu.accent,
-                        ),
+                        ]),
                       ),
-                    ),
-                ],
+                      Expanded(
+                          child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Container(
+                                  width: 36,
+                                  height: 4,
+                                  color: palette.textPrimary
+                                      .withValues(alpha: .7)),
+                              const SizedBox(height: 6),
+                              Container(
+                                  height: 15,
+                                  decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(3),
+                                      color: palette.accentSoft)),
+                              const SizedBox(height: 7),
+                              Container(
+                                  width: 56,
+                                  height: 3,
+                                  color: palette.textSecondary
+                                      .withValues(alpha: .3)),
+                              const SizedBox(height: 4),
+                              Container(
+                                  width: 44,
+                                  height: 3,
+                                  color: palette.textSecondary
+                                      .withValues(alpha: .2)),
+                            ]),
+                      )),
+                      Container(width: 16, color: palette.canvas),
+                    ]),
               ),
-              const SizedBox(height: NeuSpace.xs),
-              Text(
-                skin.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                    child: Text(skin.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            fontWeight:
+                                selected ? FontWeight.w600 : FontWeight.w500))),
+                if (selected)
+                  Icon(Icons.check_circle_rounded, size: 15, color: neu.accent),
+              ]),
             ],
           ),
         ),
@@ -1750,9 +1913,22 @@ class _SkinMarketDialog extends StatefulWidget {
 
 class _SkinMarketDialogState extends State<_SkinMarketDialog> {
   final ScrollController _scrollController = ScrollController();
+  SkinFamily? _familyFilter;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.searchController.addListener(_filter);
+  }
+
+  void _filter() {
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    setState(() {});
+  }
 
   @override
   void dispose() {
+    widget.searchController.removeListener(_filter);
     _scrollController.dispose();
     super.dispose();
   }
@@ -1761,29 +1937,31 @@ class _SkinMarketDialogState extends State<_SkinMarketDialog> {
   Widget build(BuildContext context) {
     final appearance = AppearanceScope.of(context);
     final query = widget.searchController.text.trim().toLowerCase();
-    final groups = query.isEmpty
-        ? skinGroups
-        : skinGroups
-            .map((group) => SkinGroup(
-                  id: group.id,
-                  label: group.label,
-                  skins: group.skins.where((skin) {
-                    return skin.name.toLowerCase().contains(query) ||
-                        group.label.toLowerCase().contains(query);
-                  }).toList(growable: false),
-                ))
-            .where((group) => group.skins.isNotEmpty)
-            .toList(growable: false);
+    final groups = skinGroups
+        .map((group) => SkinGroup(
+              id: group.id,
+              label: group.label,
+              skins: group.skins.where((skin) {
+                if (_familyFilter != null && skin.family != _familyFilter) {
+                  return false;
+                }
+                if (query.isEmpty) return true;
+                return skin.name.toLowerCase().contains(query) ||
+                    group.label.toLowerCase().contains(query);
+              }).toList(growable: false),
+            ))
+        .where((group) => group.skins.isNotEmpty)
+        .toList(growable: false);
     final maxListHeight =
-        (MediaQuery.sizeOf(context).height * 0.88 - 270).clamp(180.0, 420.0);
+        (MediaQuery.sizeOf(context).height * 0.88 - 300).clamp(180.0, 420.0);
 
     return NeuDialog(
       title: '皮肤市场',
-      subtitle: '搜索名称或分类，点击色板即时预览并应用',
+      subtitle: '当前已应用「${appearance.activeSkin.name}」，点击任意色板即时切换。',
       maxWidth: 680,
       actions: <Widget>[
         NeuButton(
-          label: '恢复柔冰蓝',
+          label: '恢复默认皮肤',
           onPressed: () {
             widget.onApplyAppearance(
               context,
@@ -1804,11 +1982,45 @@ class _SkinMarketDialogState extends State<_SkinMarketDialog> {
         children: <Widget>[
           NeuInsetField(
             controller: widget.searchController,
-            hint: '搜索皮肤，例如：赤陶、蓝色、舒适',
+            hint: '搜索皮肤名称或分类',
             prefixIcon: Icons.search_rounded,
-            onSubmitted: (_) => setState(() {}),
+            suffixWidget: query.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: '清空搜索',
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    onPressed: widget.searchController.clear,
+                  ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: <Widget>[
+              WorkspaceFilterChip(
+                label: '全部',
+                selected: _familyFilter == null,
+                onTap: () => setState(() => _familyFilter = null),
+              ),
+              WorkspaceFilterChip(
+                label: '基础',
+                selected: _familyFilter == SkinFamily.defaultSkin,
+                onTap: () =>
+                    setState(() => _familyFilter = SkinFamily.defaultSkin),
+              ),
+              WorkspaceFilterChip(
+                label: '单色',
+                selected: _familyFilter == SkinFamily.mono,
+                onTap: () => setState(() => _familyFilter = SkinFamily.mono),
+              ),
+              WorkspaceFilterChip(
+                label: '双色',
+                selected: _familyFilter == SkinFamily.duo,
+                onTap: () => setState(() => _familyFilter = SkinFamily.duo),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
           ConstrainedBox(
             constraints: BoxConstraints(maxHeight: maxListHeight),
             child: Scrollbar(
@@ -1823,7 +2035,7 @@ class _SkinMarketDialogState extends State<_SkinMarketDialog> {
                   children: <Widget>[
                     for (final group in groups) ...<Widget>[
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(2, 10, 2, 7),
+                        padding: const EdgeInsets.fromLTRB(2, 16, 2, 10),
                         child: Text(
                           group.label,
                           style: Theme.of(context)
@@ -1833,8 +2045,8 @@ class _SkinMarketDialogState extends State<_SkinMarketDialog> {
                         ),
                       ),
                       Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
+                        spacing: 14,
+                        runSpacing: 14,
                         children: <Widget>[
                           for (final skin in group.skins)
                             _SkinMarketCard(

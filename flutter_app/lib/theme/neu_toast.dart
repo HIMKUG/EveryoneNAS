@@ -8,8 +8,9 @@ import 'neu_theme.dart';
 
 enum NeuToastTone { info, success, warning, error }
 
-/// 全局悬浮 Toast 提示系统：
-/// 纯白玻璃质感卡片 + 柔和冷蓝阴影，使用 Overlay 悬浮于界面之上，绝不挤压页面布局。
+// 非阻塞短通知层（NeuToast）：
+// 职责：承载保存成功、复制完成、轻度警告与可忽略瞬态错误提示，不打断当前焦点和滚动位置；
+// 桌面端悬浮右上角标题栏下方，移动端避开底部五项导航栏（bottom: 84），点击即可提前关闭。
 abstract final class NeuToast {
   static OverlayEntry? _activeEntry;
   static Timer? _dismissTimer;
@@ -27,7 +28,12 @@ abstract final class NeuToast {
   }
 
   static void error(BuildContext context, String message) {
-    show(context, message, tone: NeuToastTone.error);
+    show(
+      context,
+      message,
+      tone: NeuToastTone.error,
+      duration: const Duration(milliseconds: 4200),
+    );
   }
 
   static void show(
@@ -42,10 +48,27 @@ abstract final class NeuToast {
     dismiss();
 
     late final OverlayEntry entry;
+    void scheduleDismiss() {
+      _dismissTimer?.cancel();
+      _dismissTimer = Timer(duration, () {
+        if (_activeEntry == entry) {
+          dismiss();
+        }
+      });
+    }
+
     entry = OverlayEntry(
       builder: (overlayContext) => _NeuToastOverlay(
         message: message,
         tone: tone,
+        onHoverChanged: (hovering) {
+          if (_activeEntry != entry) return;
+          if (hovering) {
+            _dismissTimer?.cancel();
+          } else {
+            scheduleDismiss();
+          }
+        },
         onDismiss: () {
           if (_activeEntry == entry) {
             dismiss();
@@ -54,13 +77,16 @@ abstract final class NeuToast {
       ),
     );
 
-    _activeEntry = entry;
-    overlay.insert(entry);
-    _dismissTimer = Timer(duration, () {
-      if (_activeEntry == entry) {
-        dismiss();
+    entry.addListener(() {
+      if (!entry.mounted && _activeEntry == entry) {
+        _dismissTimer?.cancel();
+        _dismissTimer = null;
+        _activeEntry = null;
       }
     });
+    _activeEntry = entry;
+    overlay.insert(entry);
+    scheduleDismiss();
   }
 
   static void dismiss() {
@@ -78,11 +104,13 @@ class _NeuToastOverlay extends StatefulWidget {
     required this.message,
     required this.tone,
     required this.onDismiss,
+    this.onHoverChanged,
   });
 
   final String message;
   final NeuToastTone tone;
   final VoidCallback onDismiss;
+  final ValueChanged<bool>? onHoverChanged;
 
   @override
   State<_NeuToastOverlay> createState() => _NeuToastOverlayState();
@@ -165,48 +193,61 @@ class _NeuToastOverlayState extends State<_NeuToastOverlay>
     final toastCard = Semantics(
       liveRegion: true,
       container: true,
+      button: true,
+      hint: '点击关闭提示',
       label: widget.message,
-      child: GestureDetector(
-        onTap: widget.onDismiss,
-        child: Material(
-          color: neu.transparent,
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 420),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-            decoration: BoxDecoration(
-              color: neu.surface,
-              borderRadius: const BorderRadius.all(
-                Radius.circular(NeuRadius.group),
-              ),
-              border: Border.all(
-                color: neu.hairlineBorder,
-                width: 1,
-              ),
-              boxShadow: neu.extrudedShadows,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Container(
-                  width: 28,
-                  height: 28,
-                  decoration: BoxDecoration(
-                    color: badgeBg,
-                    borderRadius: const BorderRadius.all(Radius.circular(8)),
-                  ),
-                  child: Icon(icon, size: 17, color: accentColor),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => widget.onHoverChanged?.call(true),
+        onExit: (_) => widget.onHoverChanged?.call(false),
+        child: GestureDetector(
+          onTap: widget.onDismiss,
+          child: Material(
+            color: neu.transparent,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 420),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              decoration: BoxDecoration(
+                color: neu.surface,
+                borderRadius: const BorderRadius.all(
+                  Radius.circular(NeuRadius.group),
                 ),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    widget.message,
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: neu.textPrimary,
-                          fontWeight: FontWeight.w500,
-                        ),
-                  ),
+                border: Border.all(
+                  color: neu.hairlineBorder,
+                  width: 1,
                 ),
-              ],
+                boxShadow: neu.extrudedShadows,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: badgeBg,
+                      borderRadius: const BorderRadius.all(Radius.circular(8)),
+                    ),
+                    child: Icon(icon, size: 17, color: accentColor),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      widget.message,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: neu.textPrimary,
+                            fontWeight: FontWeight.w500,
+                          ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.close_rounded,
+                    size: 15,
+                    color: neu.textSecondary,
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -228,11 +269,12 @@ class _NeuToastOverlayState extends State<_NeuToastOverlay>
         ? WindowsTitleBar.height + 12
         : 20.0;
 
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
     return Positioned(
       top: isWide ? topOffset : null,
       right: isWide ? 24 : 16,
       left: isWide ? null : 16,
-      bottom: isWide ? null : 84,
+      bottom: isWide ? null : (keyboardInset > 0 ? keyboardInset + 16 : 84),
       child: SafeArea(
         child: Align(
           alignment: isWide ? Alignment.topRight : Alignment.bottomCenter,

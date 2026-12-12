@@ -30,6 +30,7 @@ class ShizukuUserService : IShizukuLanVaultService.Stub {
             quotaGb: Long,
             port: Int,
             webPassword: String,
+            dualStack: Boolean,
         ): Boolean
 
         @JvmStatic
@@ -71,15 +72,16 @@ class ShizukuUserService : IShizukuLanVaultService.Stub {
         quotaGb: Long,
         port: Int,
         webPassword: String,
+        dualStack: Boolean,
     ): Boolean {
-        val started = nativeStartServer(vaultPath, quotaGb, port, webPassword)
+        val started = nativeStartServer(vaultPath, quotaGb, port, webPassword, dualStack)
         if (started) {
             lastLaunch = LaunchConfig(vaultPath, quotaGb, port, webPassword)
         }
         return started
     }
 
-    override fun gracefulRestart(): Boolean {
+    override fun gracefulRestart(dualStack: Boolean): Boolean {
         val launch = lastLaunch ?: return false
         if (!nativeGracefulRestart()) {
             return false
@@ -89,6 +91,7 @@ class ShizukuUserService : IShizukuLanVaultService.Stub {
             launch.quotaGb,
             launch.port,
             launch.webPassword,
+            dualStack,
         )
         if (restarted) {
             lastLaunch = launch

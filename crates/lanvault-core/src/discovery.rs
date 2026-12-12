@@ -54,12 +54,29 @@ impl MdnsRegistrar {
     /// Registers this node on `_lanvault._tcp.local.` with TXT keys `id`, `os`, `name`, `fp`
     /// and starts a periodic `255.255.255.255` UDP broadcast fallback beacon.
     pub fn register(announcement: DiscoveryAnnouncement) -> Result<Self> {
+        Self::register_bound(announcement, IpAddr::V4(Ipv4Addr::UNSPECIFIED), false)
+    }
+
+    /// Advertise the socket's actual IP families. Older clients only use IPv4.
+    pub fn register_bound(
+        announcement: DiscoveryAnnouncement,
+        bind: IpAddr,
+        dual: bool,
+    ) -> Result<Self> {
         let _probe = crate::debug_telemetry::ProbeGuard::start(
             "core.discovery",
             "discovery.mdns_register",
             Some(format!("id={} port={}", announcement.id, announcement.port)),
         );
-        let udp_beacon_task = Some(spawn_udp_beacon_sender(announcement.clone()));
+        let family = if dual {
+            "dual"
+        } else if bind.is_ipv6() {
+            "v6"
+        } else {
+            "v4"
+        };
+        let udp_beacon_task =
+            (family != "v6").then(|| spawn_udp_beacon_sender(announcement.clone(), bind));
         let daemon = match ServiceDaemon::new() {
             Ok(daemon) => daemon,
             Err(err) => {
@@ -78,18 +95,27 @@ impl MdnsRegistrar {
             ("os", announcement.os.as_str()),
             ("name", announcement.name.as_str()),
             ("fp", announcement.fp.as_str()),
+            ("net", family),
         ];
-
+        let fixed_ip = if bind.is_unspecified() {
+            String::new()
+        } else {
+            bind.to_string()
+        };
         let service_info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             &announcement.id,
             &hostname,
-            "",
+            fixed_ip.as_str(),
             announcement.port,
             &properties[..],
         )
-        .map_err(|e| LanVaultError::Discovery(format!("invalid mDNS ServiceInfo: {e}")))?
-        .enable_addr_auto();
+        .map_err(|e| LanVaultError::Discovery(format!("invalid mDNS ServiceInfo: {e}")))?;
+        let service_info = if bind.is_unspecified() {
+            service_info.enable_addr_auto()
+        } else {
+            service_info
+        };
 
         let fullname = service_info.get_fullname().to_string();
         if let Err(err) = daemon.register(service_info) {
@@ -179,7 +205,10 @@ impl DiscoveryBrowser {
                         let Some(fp) = info.get_property_val_str("fp") else {
                             continue;
                         };
-                        let Some(ipv4) = info.get_addresses_v4().into_iter().next() else {
+                        let Some(ip) = discovery_address(
+                            info.get_property_val_str("net"),
+                            info.get_addresses().iter().map(|addr| addr.to_ip_addr()),
+                        ) else {
                             continue;
                         };
                         let peer = DiscoveredPeerInfo {
@@ -187,7 +216,7 @@ impl DiscoveryBrowser {
                             device_name: name.to_string(),
                             os_type: os.to_string(),
                             fingerprint: fp.to_string(),
-                            ip: IpAddr::V4(ipv4),
+                            ip,
                             port: info.get_port(),
                             via_mdns: true,
                         };
@@ -244,9 +273,29 @@ impl Drop for DiscoveryBrowser {
     }
 }
 
-fn spawn_udp_beacon_sender(announcement: DiscoveryAnnouncement) -> JoinHandle<()> {
+fn discovery_address(family: Option<&str>, ips: impl Iterator<Item = IpAddr>) -> Option<IpAddr> {
+    // An old server may advertise interface AAAA records despite listening only
+    // on IPv4. Use IPv6 only if the service explicitly advertises support.
+    ips.filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+        .filter(|ip| match ip {
+            IpAddr::V4(v4) => family != Some("v6") && !v4.is_broadcast(),
+            IpAddr::V6(v6) => {
+                matches!(family, Some("dual" | "v6"))
+                    && !v6.is_unicast_link_local()
+                    && v6.to_ipv4_mapped().is_none()
+            }
+        })
+        .min_by_key(|ip| ip.is_ipv6())
+}
+
+fn spawn_udp_beacon_sender(announcement: DiscoveryAnnouncement, bind: IpAddr) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let Ok(socket) = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await else {
+        let source = if bind.is_ipv6() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            bind
+        };
+        let Ok(socket) = UdpSocket::bind(SocketAddr::new(source, 0)).await else {
             warn!("UDP broadcast sender failed to bind ephemeral socket");
             return;
         };
@@ -327,5 +376,30 @@ fn sanitize_label(raw: &str) -> String {
         "node".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_respects_advertised_address_families() {
+        let v4 = "192.0.2.1".parse().unwrap();
+        let v6 = "fd00::1".parse().unwrap();
+        let link = "fe80::1".parse().unwrap();
+        assert_eq!(discovery_address(None, [v6].into_iter()), None);
+        assert_eq!(
+            discovery_address(Some("dual"), [link, v6].into_iter()),
+            Some(v6)
+        );
+        assert_eq!(
+            discovery_address(Some("dual"), [v6, v4].into_iter()),
+            Some(v4)
+        );
+        assert_eq!(
+            discovery_address(Some("v6"), [v4, v6].into_iter()),
+            Some(v6)
+        );
     }
 }

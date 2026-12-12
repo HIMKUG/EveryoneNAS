@@ -153,6 +153,23 @@ struct BucketState {
     last_refill: Instant,
 }
 
+impl BucketState {
+    fn reserve(&mut self, now: Instant, bytes: usize) -> Duration {
+        if self.rate_bytes_per_sec <= 0.0 || bytes == 0 {
+            return Duration::ZERO;
+        }
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.last_refill = now;
+        // Negative tokens represent bytes reserved by uploads that are still
+        // sleeping. Concurrent callers must wait behind those reservations.
+        self.tokens =
+            (self.tokens + elapsed * self.rate_bytes_per_sec).min(self.capacity) - bytes as f64;
+        Duration::from_secs_f64((-self.tokens).max(0.0) / self.rate_bytes_per_sec)
+    }
+}
+
 impl TokenBucket {
     pub fn new(max_kbps: u32) -> Self {
         let rate = (max_kbps as f64) * 1024.0;
@@ -171,36 +188,20 @@ impl TokenBucket {
         let rate = (max_kbps as f64) * 1024.0;
         state.rate_bytes_per_sec = rate;
         state.capacity = rate.max(64.0 * 1024.0);
-        state.tokens = state.tokens.min(state.capacity);
+        state.tokens = if rate == 0.0 {
+            state.capacity
+        } else {
+            state.tokens.min(state.capacity)
+        };
         state.last_refill = Instant::now();
     }
 
     /// 申请发送 `bytes` 字节的令牌；若限速为 0 则立即放行，否则精确休眠补齐赤字。
     pub async fn acquire(&self, bytes: usize) {
-        let wait = {
-            let mut state = self.inner.lock().await;
-            if state.rate_bytes_per_sec <= 0.0 {
-                return;
-            }
-            let now = Instant::now();
-            let elapsed = now
-                .saturating_duration_since(state.last_refill)
-                .as_secs_f64();
-            state.tokens = (state.tokens + elapsed * state.rate_bytes_per_sec).min(state.capacity);
-            state.last_refill = now;
-
-            let needed = bytes as f64;
-            if state.tokens >= needed {
-                state.tokens -= needed;
-                return;
-            }
-            let deficit = needed - state.tokens;
-            state.tokens = 0.0;
-            let wait = Duration::from_secs_f64(deficit / state.rate_bytes_per_sec);
-            state.last_refill = now + wait;
-            wait
-        };
-        time::sleep(wait).await;
+        let wait = self.inner.lock().await.reserve(Instant::now(), bytes);
+        if !wait.is_zero() {
+            time::sleep(wait).await;
+        }
     }
 }
 
@@ -496,6 +497,8 @@ impl SharedProgress {
     }
 }
 
+type RemoteChunks = HashSet<(String, [u8; 32])>;
+
 /// 客户端增量同步引擎。
 pub struct SyncEngine {
     http: Client,
@@ -507,7 +510,7 @@ pub struct SyncEngine {
     env: Arc<RwLock<DeviceEnvironment>>,
     rate_limiter: Arc<TokenBucket>,
     progress_tx: broadcast::Sender<SyncProgress>,
-    known_remote_chunks: Arc<RwLock<HashSet<(String, [u8; 32])>>>,
+    known_remote_chunks: Arc<RwLock<RemoteChunks>>,
     pack_pool: usize,
     /// 快速模式开关：启用后使用固定 4 MiB 顺序大块 + Raw 免压缩，最大化局域网吞吐。
     fast_mode: AtomicBool,
@@ -626,6 +629,17 @@ impl SyncEngine {
         holder_id: &str,
     ) -> Result<BindingSyncReport, ClientError> {
         self.check_policy().await?;
+        if !generation.collisions.is_empty() {
+            return Err(ClientError::InvalidInput(format!(
+                "cannot sync {} conflicting source paths",
+                generation.collisions.len()
+            )));
+        }
+        if rule.mode == SyncRuleMode::MirrorSync && !generation.complete {
+            return Err(ClientError::InvalidInput(
+                "cannot mirror an incomplete source scan".to_string(),
+            ));
+        }
 
         let vault_id = binding.target_vault_id.as_deref().ok_or_else(|| {
             ClientError::InvalidInput(format!(
@@ -1453,7 +1467,6 @@ impl SyncEngine {
 
         let pack_pool = self.pack_pool;
         let (result_tx, mut result_rx) = mpsc::channel::<PackResult>(CHUNK_QUEUE_DEPTH * 2);
-        let result_error_tx = result_tx.clone();
 
         let mut job_senders: Vec<std::sync::mpsc::SyncSender<PackJob>> =
             Vec::with_capacity(pack_pool);
@@ -1486,14 +1499,13 @@ impl SyncEngine {
                                 break;
                             }
                         }
-                    })
-                    .expect("spawn chunk pack worker"),
+                    })?,
             );
         }
-        drop(result_tx);
-
+        // Move the last sender into the producer. A spare sender in this
+        // scope prevents recv() from reaching EOF and flushing the last batch.
+        let producer_error_tx = result_tx;
         let seal_for_producer = Arc::clone(&seal_ctx);
-        let producer_error_tx = result_error_tx.clone();
         let producer = tokio::task::spawn_blocking(move || {
             let file = match File::open(&abs_path) {
                 Ok(f) => f,
@@ -1760,9 +1772,15 @@ impl SyncEngine {
 
         // 先丢弃接收端，确保提前退出时不会因有界通道满导致打包线程与生产者永久死锁。
         drop(result_rx);
-        let _ = producer.await;
+        if let Err(err) = producer.await {
+            loop_err.get_or_insert_with(|| ClientError::Io(std::io::Error::other(err)));
+        }
         for handle in pack_threads {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                loop_err.get_or_insert_with(|| {
+                    ClientError::Io(std::io::Error::other("chunk pack worker panicked"))
+                });
+            }
         }
 
         if loop_err.is_some() {
@@ -1798,6 +1816,12 @@ impl SyncEngine {
         if let Some(err) = loop_err {
             return Err(err);
         }
+        if file_bytes != expected_size {
+            return Err(ClientError::InvalidInput(format!(
+                "incomplete backup of {}: processed {file_bytes} of {expected_size} bytes",
+                snapshot.rel_path
+            )));
+        }
 
         ordered_hashes.sort_unstable_by_key(|(idx, _)| *idx);
         let hashes: Vec<[u8; 32]> = ordered_hashes.into_iter().map(|(_, h)| h).collect();
@@ -1815,8 +1839,6 @@ impl SyncEngine {
             bytes_processed: file_bytes,
         })
     }
-
-    /// 把已确认落盘的远端块写入去重缓存（带 25% 渐进淘汰，避免整表清空）。
 
     /// 批量向服务端探测缺失分片，跳过已落盘分片实现大文件内秒级断点续传。
     async fn filter_missing_remote_chunks(
@@ -1859,6 +1881,7 @@ impl SyncEngine {
         Some(set)
     }
 
+    /// 把已确认落盘的远端块写入去重缓存（带 25% 渐进淘汰，避免整表清空）。
     async fn record_remote_chunk(&self, vault_id: &str, hash: [u8; 32]) {
         let mut guard = self.known_remote_chunks.write().await;
         if guard.len() >= MAX_KNOWN_REMOTE_CHUNKS {
@@ -2003,6 +2026,76 @@ fn unix_now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_files_are_seen_on_the_first_reconciliation() {
+        let db = Database::open_in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("fresh-scan-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("new.txt");
+        fs::write(&file, b"new").unwrap();
+        let diff = crate::scanner::reconcile_directory(&db, "rule", "vault", &root).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].rel_path, "new.txt");
+    }
+
+    #[tokio::test]
+    async fn file_pipeline_closes_when_the_last_worker_finishes() {
+        let key = SymmetricKey::generate();
+        let engine = SyncEngine::new(
+            "https://127.0.0.1".into(),
+            None,
+            "sender".into(),
+            key.clone(),
+            PowerNetworkPolicy::default(),
+            DeviceEnvironment::default(),
+            None,
+            crate::transport::PeerFingerprint::from_public_key(&[1; 32]),
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("pack-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("test.txt");
+        let data = b"already stored";
+        fs::write(&file, data).unwrap();
+        let snapshot = crate::scanner::inspect_single_file(&root, &file)
+            .unwrap()
+            .unwrap();
+        let ctx = ChunkSealContext::new(&key, b"vault");
+        let (packed, _) =
+            pack_chunk_adaptive_with_context(data, Some(&ctx), DEFAULT_ZSTD_LEVEL, false).unwrap();
+        engine
+            .record_remote_chunk("vault", packed.stored_hash)
+            .await;
+        let progress = Arc::new(SharedProgress::new(snapshot.size));
+        let result = time::timeout(
+            Duration::from_secs(3),
+            engine.sync_single_file("rule", "vault", &key, snapshot, progress),
+        )
+        .await;
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+        let outcome = result.expect("pack results channel never closed").unwrap();
+        assert_eq!(outcome.chunk_hashes, vec![packed.stored_hash]);
+        assert_eq!(outcome.chunks_deduplicated, 1);
+    }
+
+    #[test]
+    fn concurrent_uploads_reserve_distinct_bandwidth() {
+        let mut bucket = TokenBucket::new(64).inner.into_inner();
+        let now = bucket.last_refill;
+        assert_eq!(bucket.reserve(now, 64 * 1024), Duration::ZERO);
+        assert_eq!(bucket.reserve(now, 64 * 1024), Duration::from_secs(1));
+        assert_eq!(bucket.reserve(now, 64 * 1024), Duration::from_secs(2));
+        let later = now + Duration::from_millis(1500);
+        assert_eq!(bucket.reserve(later, 32 * 1024), Duration::from_secs(1));
+        assert_eq!(
+            bucket.reserve(now + Duration::from_secs(4), 64 * 1024),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn pending_checkpoint_requires_retry_until_committed() {

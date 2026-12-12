@@ -6,6 +6,8 @@
 
 mod catalog_routes;
 mod debug_routes;
+pub mod desktop;
+pub mod paired_folder;
 mod groups_routes;
 use catalog_routes::*;
 use debug_routes::*;
@@ -197,6 +199,7 @@ pub enum WsServerEvent {
 
 /// Shared runtime state injected into all Axum handlers.
 pub struct AppState {
+    pub desktop: desktop::Desktop,
     pub device_id: String,
     pub identity: Arc<DeviceIdentity>,
     pub clipboard_key: SymmetricKey,
@@ -356,6 +359,7 @@ impl AppState {
     /// 4. Run `PRAGMA wal_checkpoint(TRUNCATE)`
     pub async fn execute_graceful_restart(self: Arc<Self>) -> lanvault_core::Result<()> {
         self.accepting_tasks.store(false, Ordering::SeqCst);
+        self.desktop.stop();
         let _ = self.ws_tx.send(WsServerEvent::ServerRestarting {
             drain_secs: GRACEFUL_DRAIN_SECS,
         });
@@ -401,6 +405,8 @@ impl AppState {
 /// Builds the Axum 0.8 router with all REST endpoints, `/ws`, and optional embedded Web UI.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let protected_router = Router::new()
+        .route("/api/paired-folder", post(paired_folder::handle).layer(DefaultBodyLimit::max(paired_folder::PART)))
+        .route("/api/desktop", post(desktop::handle).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/auth/logout", post(handle_logout))
         .route("/api/system/status", get(handle_system_status))
         .route("/api/system/restart", post(handle_system_restart))
@@ -553,7 +559,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             require_auth_middleware,
         ));
 
-    let api_router = Router::new()
+    Router::new()
         .route("/api/auth/login", post(handle_login))
         .route("/api/peers/pair", post(handle_pair_peer))
         .route(
@@ -568,9 +574,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/peers/pair-status", post(handle_pair_request_status))
         .merge(protected_router)
         .layer(CookieManagerLayer::new())
-        .with_state(state);
-
-    api_router
+        .with_state(state)
 }
 
 // =============================================================================
@@ -678,6 +682,14 @@ async fn limit_transfer_upload(request: Request, next: Next) -> Response {
     }
 }
 
+fn local_admin_only() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "local_admin_only" })),
+    )
+        .into_response()
+}
+
 async fn require_auth_middleware(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -686,6 +698,12 @@ async fn require_auth_middleware(
 ) -> Response {
     match require_auth(&state, &cookies) {
         Ok(session) => {
+            if session.is_admin
+                && !request.extensions().get::<ConnectInfo<LanConnectionInfo>>()
+                    .is_some_and(|info| info.0.permits_admin())
+            {
+                return local_admin_only();
+            }
             request.extensions_mut().insert(session);
             next.run(request).await
         }
@@ -1124,10 +1142,14 @@ struct ClipboardEnvelope {
 
 async fn handle_login(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(LanConnectionInfo { addr, secure }): ConnectInfo<LanConnectionInfo>,
+    ConnectInfo(connection): ConnectInfo<LanConnectionInfo>,
     cookies: Cookies,
     Json(req): Json<LoginRequest>,
 ) -> Response {
+    if !connection.permits_admin() {
+        return local_admin_only();
+    }
+    let LanConnectionInfo { addr, secure, .. } = connection;
     let auth = Arc::clone(&state.auth);
     let client_ip = addr.ip();
     let password = req.password;
@@ -1189,7 +1211,7 @@ async fn handle_login(
 async fn handle_logout(
     State(state): State<Arc<AppState>>,
     ConnectInfo(LanConnectionInfo { secure, .. }): ConnectInfo<LanConnectionInfo>,
-    Extension(_session): Extension<SessionInfo>,
+    Extension(session): Extension<SessionInfo>,
     cookies: Cookies,
 ) -> Response {
     let token = cookies
@@ -1201,6 +1223,9 @@ async fn handle_logout(
         Err(resp) => return resp,
     };
     state.auth.revoke_session(&token);
+    if let Some(device) = session.device_id {
+        state.desktop.revoke(&device);
+    }
     let token_hash = hex::encode(blake3_hash(token.as_bytes()));
     if let Err(err) = state.db.revoke_session(
         &token_hash,
@@ -2358,6 +2383,9 @@ impl AppState {
         };
 
         self.db.upsert_trusted_peer(&peer)?;
+        // Re-pairing never inherits an existing desktop grant, even when the
+        // device key and short device ID remain unchanged.
+        self.desktop.revoke(&peer_device_id);
         self.auth.unrevoke_device(&peer_device_id);
 
         let session_token = self.auth.issue_peer_session(peer_device_id);
@@ -2610,7 +2638,7 @@ impl AppState {
 
 async fn handle_pair_peer(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(LanConnectionInfo { addr, secure }): ConnectInfo<LanConnectionInfo>,
+    ConnectInfo(LanConnectionInfo { addr, secure, .. }): ConnectInfo<LanConnectionInfo>,
     cookies: Cookies,
     Json(req): Json<PairPinRequest>,
 ) -> Response {
@@ -2962,7 +2990,7 @@ async fn handle_peer_heartbeat(
         Ok(None) => return unauthorized_response(),
         Err(err) => return map_domain_error(err),
     };
-    if state.auth.validate_session_device_active(&device_id) == false {
+    if !state.auth.validate_session_device_active(&device_id) {
         return unauthorized_response();
     }
 
@@ -3078,7 +3106,7 @@ async fn handle_peer_session_challenge(
 
 async fn handle_peer_session_renew(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(LanConnectionInfo { addr, secure }): ConnectInfo<LanConnectionInfo>,
+    ConnectInfo(LanConnectionInfo { addr, secure, .. }): ConnectInfo<LanConnectionInfo>,
     cookies: Cookies,
     Json(req): Json<PeerSessionRenewRequest>,
 ) -> Response {
@@ -3175,6 +3203,7 @@ async fn handle_delete_peer(
     }
     match state.db.delete_trusted_peer(&device_id) {
         Ok(true) => {
+            state.desktop.revoke(&device_id);
             if let Err(err) = state.db.revoke_peer_from_all_groups(&device_id) {
                 return map_domain_error(err);
             }
@@ -3257,6 +3286,7 @@ fn sanitize_transfer_filename(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::result_large_err)] // Axum response passed directly to the caller.
 fn transfer_owner_id(session: &SessionInfo) -> Result<String, Response> {
     if let Some(device_id) = session
         .device_id
@@ -3341,15 +3371,11 @@ fn complete_received_transfer(
     staging: &StdPath,
 ) -> lanvault_core::Result<i64> {
     let now = unix_timestamp_secs();
-    let peer_name = db
-        .get_trusted_peer(&record.owner_device_id)?
-        .map(|peer| peer.device_name)
-        .unwrap_or_else(|| "对端设备".to_string());
     db.complete_transfer_session_with_history(
         &record.transfer_id,
         &destination.to_string_lossy(),
         &record.filename,
-        &peer_name,
+        &record.owner_device_id,
         record.total_size,
         now,
     )?;
@@ -3979,6 +4005,72 @@ async fn handle_transfer_commit(
     }
 }
 
+/// Reuse the normal single-part transfer path for direct clipboard attachments.
+/// Quotas, no-clobber publication, restart recovery and the history row are the
+/// same as for large transfers. Retries use the same sender-scoped transfer ID.
+#[allow(clippy::result_large_err)] // Preserve the existing transfer handlers' response.
+async fn receive_clipboard_file(
+    state: &Arc<AppState>,
+    session: &SessionInfo,
+    message_id: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Result<(), Response> {
+    let transfer_id = format!("clip-{}", hex::encode(blake3_hash(message_id.as_bytes())));
+    let scoped_id = scoped_transfer_id(&transfer_owner_id(session)?, &transfer_id);
+    let request = TransferInitRequest {
+        transfer_id: transfer_id.clone(),
+        filename: filename.to_string(),
+        total_size: bytes.len() as u64,
+        chunk_size: (bytes.len() as u64).max(1),
+        file_blake3_hex: hex::encode(blake3_hash(&bytes)),
+    };
+    let init = handle_transfer_init(
+        State(Arc::clone(state)),
+        Extension(session.clone()),
+        Json(request),
+    )
+    .await;
+    if !init.status().is_success() {
+        return Err(init);
+    }
+    let session_record = state
+        .db
+        .get_transfer_session_metadata(&scoped_id)
+        .map_err(map_domain_error)?
+        .ok_or_else(|| internal_error("clipboard transfer not found".into()))?;
+    if session_record.status != "completed" && session_record.saved_path.is_none() {
+        let part = handle_transfer_part(
+            State(Arc::clone(state)),
+            Extension(session.clone()),
+            Path((transfer_id.clone(), 0)),
+            HeaderMap::new(),
+            Bytes::from(bytes),
+        )
+        .await;
+        if !part.status().is_success() {
+            return Err(part);
+        }
+    }
+    let commit = handle_transfer_commit(
+        State(Arc::clone(state)),
+        Extension(session.clone()),
+        Path(transfer_id),
+    )
+    .await;
+    if !commit.status().is_success() {
+        return Err(commit);
+    }
+    Ok(())
+}
+
+fn replay_clipboard_receipt(raw: &str) -> Response {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(existing) => (StatusCode::OK, Json(existing)).into_response(),
+        Err(err) => map_domain_error(err.into()),
+    }
+}
+
 async fn handle_clipboard_push(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<SessionInfo>,
@@ -4007,6 +4099,16 @@ async fn handle_clipboard_push(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+    match state
+        .db
+        .message_receipt(&sender_device_id, &client_msg_id, &state.device_id)
+    {
+        Ok(Some(existing)) => return replay_clipboard_receipt(&existing),
+        Err(err) => return map_domain_error(err),
+        Ok(None) => {}
+    }
+
+    let mut local_wire = None;
     let content = if session.is_admin {
         let wire = match encrypt_aead(&state.clipboard_key, req.content.as_bytes(), CLIPBOARD_AAD) {
             Ok(wire) => wire,
@@ -4019,11 +4121,15 @@ async fn handle_clipboard_push(
             Err(err) => return map_domain_error(err.into()),
         }
     } else {
-        if serde_json::from_str::<ClipboardEnvelope>(&req.content).is_err() {
-            return map_domain_error(LanVaultError::InvalidInput(
-                "peer clipboard content must contain an encrypted envelope".to_string(),
-            ));
-        }
+        let envelope = match serde_json::from_str::<ClipboardEnvelope>(&req.content) {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                return map_domain_error(LanVaultError::InvalidInput(
+                    "peer clipboard content must contain an encrypted envelope".to_string(),
+                ))
+            }
+        };
+        local_wire = Some(envelope.wire_hex);
         req.content
     };
 
@@ -4076,6 +4182,18 @@ async fn handle_clipboard_push(
             });
             continue;
         }
+        // A peer paired directly to this server sends to the server's own ID.
+        // It has no peer row or heartbeat lease for itself.
+        if target_id == &state.device_id {
+            delivered_targets.push(target_id.clone());
+            targets.push(MessageTargetAck {
+                target_device_id: target_id.clone(),
+                status: "delivered".into(),
+                error_code: None,
+                error_message: None,
+            });
+            continue;
+        }
         let trusted = match state.db.get_trusted_peer(target_id) {
             Ok(peer) => peer,
             Err(err) => return map_domain_error(err),
@@ -4120,44 +4238,88 @@ async fn handle_clipboard_push(
         Err(err) => return map_domain_error(err.into()),
     };
 
-    // Enforce idempotency per (sender_device_id, client_msg_id, server_device_id).
-    match state.db.record_or_check_message_dedup(
+    // A transient zero-delivery receipt must not mask a later successful retry.
+    if delivered_to == 0 && targets.iter().any(|ack| ack.status == "offline") {
+        return (StatusCode::OK, Json(response_value)).into_response();
+    }
+
+    let history = if delivered_targets.contains(&state.device_id) {
+        let Some(wire_hex) = local_wire else {
+            return unauthorized_response();
+        };
+        let Ok(wire) = hex::decode(&wire_hex) else {
+            return map_domain_error(LanVaultError::InvalidInput("invalid clipboard hex".into()));
+        };
+        let Ok(bytes) = lanvault_core::decrypt_aead(&state.clipboard_key, &wire, CLIPBOARD_AAD)
+        else {
+            return map_domain_error(LanVaultError::InvalidInput(
+                "invalid clipboard envelope".into(),
+            ));
+        };
+        match req.kind {
+            ClipboardKind::Text => {
+                if bytes.is_empty() || std::str::from_utf8(&bytes).is_err() {
+                    return map_domain_error(LanVaultError::InvalidInput(
+                        "invalid clipboard text".into(),
+                    ));
+                }
+                Some(lanvault_core::TransferHistoryRecord {
+                    id: 0,
+                    direction: "received".into(),
+                    kind: "clipboard".into(),
+                    title: "剪贴板文本".into(),
+                    subtitle: "收到剪贴板文本".into(),
+                    peer_name: sender_device_id.clone(),
+                    content: Some(wire_hex),
+                    size_bytes: bytes.len() as u64,
+                    created_at: timestamp,
+                })
+            }
+            ClipboardKind::File => {
+                let Some(filename) = req.filename.as_deref().filter(|s| !s.trim().is_empty())
+                else {
+                    return map_domain_error(LanVaultError::InvalidInput(
+                        "missing filename".into(),
+                    ));
+                };
+                if let Err(resp) =
+                    receive_clipboard_file(&state, &session, &client_msg_id, filename, bytes).await
+                {
+                    return resp;
+                }
+                None
+            }
+        }
+    } else {
+        Some(lanvault_core::TransferHistoryRecord {
+            id: 0,
+            direction: "send".into(),
+            kind: match req.kind {
+                ClipboardKind::Text => "text",
+                ClipboardKind::File => "file",
+            }
+            .into(),
+            title: req
+                .filename
+                .clone()
+                .unwrap_or_else(|| format!("clipboard:{client_msg_id}")),
+            subtitle: format!("delivered={delivered_to}/{}", targets.len()),
+            peer_name: sender_device_id.clone(),
+            content: None,
+            size_bytes: raw_size_bytes,
+            created_at: timestamp,
+        })
+    };
+    match state.db.record_message_with_history(
         &sender_device_id,
         &client_msg_id,
         &state.device_id,
         &ack_json,
+        history.as_ref(),
     ) {
-        Ok(Some(existing_ack_json)) => {
-            let existing: serde_json::Value = match serde_json::from_str(&existing_ack_json) {
-                Ok(v) => v,
-                Err(err) => return map_domain_error(err.into()),
-            };
-            return (StatusCode::OK, Json(existing)).into_response();
-        }
+        Ok(Some(existing)) => return replay_clipboard_receipt(&existing),
         Ok(None) => {}
         Err(err) => return map_domain_error(err),
-    }
-
-    let kind_str = match req.kind {
-        ClipboardKind::Text => "text",
-        ClipboardKind::File => "file",
-    };
-    let title = req
-        .filename
-        .clone()
-        .unwrap_or_else(|| format!("clipboard:{client_msg_id}"));
-    let subtitle = format!("delivered={delivered_to}/{}", targets.len());
-    if let Err(err) = state.db.insert_transfer_record(
-        "send",
-        kind_str,
-        &title,
-        &subtitle,
-        &sender_device_id,
-        None,
-        raw_size_bytes,
-        timestamp,
-    ) {
-        return map_domain_error(err);
     }
 
     if explicit_targets.is_some() {
@@ -4200,14 +4362,22 @@ async fn handle_clipboard_push(
 
 async fn handle_clipboard_history(
     State(state): State<Arc<AppState>>,
-    Extension(_session): Extension<SessionInfo>,
+    Extension(session): Extension<SessionInfo>,
     Query(query): Query<ClipboardHistoryQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let transfers = match state.db.list_transfer_records(limit) {
+    let mut transfers = match state.db.list_transfer_records(limit) {
         Ok(records) => records,
         Err(err) => return map_domain_error(err),
     };
+    // Peers share the clipboard group key. Never expose another device's
+    // inbox ciphertext, local file paths or queued payloads through this API.
+    if !session.is_admin {
+        transfers.retain(|row| {
+            row.direction == "send" && session.device_id.as_deref() == Some(&row.peer_name)
+        });
+        return Json(serde_json::json!({ "transfers": transfers, "outbox": [] })).into_response();
+    }
     let outbox = match state
         .db
         .list_outbox_messages(query.session_key.as_deref(), limit)
@@ -4305,7 +4475,9 @@ async fn serve_ws_connection(
                     Ok(ev) => {
                         if matches!(
                             ev,
-                            WsServerEvent::BitRotAlert(_) | WsServerEvent::PairingRequested(_)
+                            WsServerEvent::BitRotAlert(_)
+                                | WsServerEvent::PairingRequested(_)
+                                | WsServerEvent::TransferReceived { .. }
                         ) && connected_device_id.is_some()
                         {
                             continue;
@@ -4315,7 +4487,7 @@ async fn serve_ws_connection(
                             ..
                         } = ev
                         {
-                            if connected_device_id.as_deref() != Some(target_id.as_str()) {
+                            if connected_device_id.as_deref().unwrap_or(&state.device_id) != target_id {
                                 continue;
                             }
                         }
@@ -4415,7 +4587,7 @@ mod batch_security_tests {
         let dir =
             std::env::temp_dir().join(format!("everyonenas-web-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let db = Arc::new(Database::open(&dir.join("index.db")).expect("open test db"));
+        let db = Arc::new(Database::open(dir.join("index.db")).expect("open test db"));
         let vault_store = Arc::new(VaultStore::new(Arc::clone(&db)));
         vault_store
             .create_vault(
@@ -4445,6 +4617,7 @@ mod batch_security_tests {
                 .expect("auth manager"),
         );
         let state = Arc::new(AppState {
+            desktop: desktop::Desktop::default(),
             device_id,
             identity,
             clipboard_key,

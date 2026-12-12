@@ -130,6 +130,9 @@ mod win_scm {
         if let Some(vault_root) = std::env::var_os("LANVAULT_VAULT_ROOT") {
             cfg.vault_root = PathBuf::from(vault_root);
         }
+        if let Ok(bind_addr) = std::env::var("LANVAULT_BIND_ADDR") {
+            cfg.bind_addr = bind_addr;
+        }
         if let Ok(port_raw) = std::env::var("LANVAULT_PORT") {
             cfg.port = port_raw
                 .parse()

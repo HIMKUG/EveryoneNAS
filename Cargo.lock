@@ -1237,6 +1237,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1315,15 +1321,31 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "argon2",
+ "base64 0.22.1",
  "flutter_rust_bridge",
  "hex",
+ "if-addrs",
+ "jpeg-encoder",
  "lanvault-client",
  "lanvault-core",
+ "lanvault-relay",
  "lanvault-server",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "lanvault-relay"
+version = "0.2.2"
+dependencies = [
+ "blake3",
+ "hex",
+ "rand 0.8.8",
  "tokio",
  "tracing",
 ]
@@ -1334,17 +1356,20 @@ version = "0.2.2"
 dependencies = [
  "argon2",
  "axum",
+ "base64 0.22.1",
  "blake3",
  "dashmap 6.2.1",
  "futures-util",
  "hex",
  "lanvault-client",
  "lanvault-core",
+ "lanvault-relay",
  "rand 0.8.8",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tower-cookies",

@@ -1889,6 +1889,26 @@ impl Database {
         now_ts: i64,
         batch_limit: usize,
     ) -> Result<Vec<(String, usize)>> {
+        self.recycle_catalog_versions(None, now_ts, batch_limit)
+    }
+
+    /// A per-vault GC pass must not expire versions owned by another vault.
+    pub fn recycle_expired_catalog_versions_for_vault(
+        &self,
+        vault_id: &str,
+        now_ts: i64,
+        batch_limit: usize,
+    ) -> Result<usize> {
+        let counts = self.recycle_catalog_versions(Some(vault_id), now_ts, batch_limit)?;
+        Ok(counts.into_iter().map(|(_, count)| count).sum())
+    }
+
+    fn recycle_catalog_versions(
+        &self,
+        vault_filter: Option<&str>,
+        now_ts: i64,
+        batch_limit: usize,
+    ) -> Result<Vec<(String, usize)>> {
         let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let limit_i64 = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
@@ -1901,6 +1921,7 @@ impl Database {
                 WHERE cv.expires_at IS NOT NULL
                   AND cv.expires_at <= ?1
                   AND cv.recycled_at IS NULL
+                  AND (?3 IS NULL OR cv.vault_id = ?3)
                   AND NOT EXISTS (
                       SELECT 1 FROM sync_leases sl
                       WHERE sl.binding_id = cv.binding_id AND sl.expires_at > ?1
@@ -1914,7 +1935,7 @@ impl Database {
                 "#,
             )?;
             let rows = stmt
-                .query_map(params![now_ts, limit_i64], |row| {
+                .query_map(params![now_ts, limit_i64, vault_filter], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1923,31 +1944,20 @@ impl Database {
 
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (version_id, vault_id) in candidates {
-            tx.execute(
-                "UPDATE chunks
-                 SET ref_count = MAX(
-                     0,
-                     ref_count - (
-                         SELECT COUNT(*) FROM catalog_chunk_refs ccr
-                         WHERE ccr.owner_kind = 'version'
-                           AND ccr.owner_id = ?1
-                           AND ccr.vault_id = chunks.vault_id
-                           AND ccr.chunk_hash = chunks.hash_blake3
-                     )
-                 )
-                 WHERE EXISTS (
-                     SELECT 1 FROM catalog_chunk_refs ccr
-                     WHERE ccr.owner_kind = 'version'
-                       AND ccr.owner_id = ?1
-                       AND ccr.vault_id = chunks.vault_id
-                       AND ccr.chunk_hash = chunks.hash_blake3
+            // A version owns at most one reference per chunk, even when the
+            // same bytes occur many times within the file.
+            tx.prepare_cached(
+                "UPDATE chunks SET ref_count = MAX(0, ref_count - 1)
+                 WHERE vault_id = ?2 AND hash_blake3 IN (
+                     SELECT chunk_hash FROM catalog_chunk_refs
+                     WHERE owner_kind = 'version' AND owner_id = ?1 AND vault_id = ?2
                  )",
-                params![version_id],
-            )?;
+            )?
+            .execute(params![version_id, vault_id])?;
             tx.execute(
                 "DELETE FROM catalog_chunk_refs
-                 WHERE owner_kind = 'version' AND owner_id = ?1",
-                params![version_id],
+                 WHERE owner_kind = 'version' AND owner_id = ?1 AND vault_id = ?2",
+                params![version_id, vault_id],
             )?;
             tx.execute(
                 "UPDATE catalog_versions SET recycled_at = ?1 WHERE version_id = ?2",
@@ -2128,6 +2138,16 @@ impl Database {
         Ok(next_seq)
     }
 
+    pub fn get_outbox_message(&self, id: &str) -> Result<MessageOutboxRecord> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT client_msg_id, local_seq, session_key, kind, title, content,
+                    file_path, file_hash_hex, size_bytes, overall_status, created_at, updated_at
+             FROM message_outbox WHERE client_msg_id = ?1",
+        )?;
+        Ok(stmt.query_row(params![id], row_to_message_outbox)?)
+    }
+
     pub fn list_outbox_messages(
         &self,
         session_key: Option<&str>,
@@ -2195,6 +2215,16 @@ impl Database {
         now_ts: i64,
         limit: usize,
     ) -> Result<Vec<MessageOutboxTargetRecord>> {
+        self.list_due_outbox_channel(now_ts, limit, None)
+    }
+
+    /// Independent queues keep text and small attachments responsive during large uploads.
+    pub fn list_due_outbox_channel(
+        &self,
+        now_ts: i64,
+        limit: usize,
+        channel: Option<&str>,
+    ) -> Result<Vec<MessageOutboxTargetRecord>> {
         let conn = self.lock_conn();
         let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(
@@ -2204,12 +2234,13 @@ impl Database {
             FROM message_outbox_targets
             WHERE status IN ('sending', 'pending')
               AND (next_retry_at IS NULL OR next_retry_at <= ?1)
-            ORDER BY updated_at ASC
+              AND (?3 IS NULL OR channel = ?3)
+            ORDER BY updated_at ASC, rowid ASC
             LIMIT ?2
             "#,
         )?;
         let rows = stmt
-            .query_map(params![now_ts, limit_i64], row_to_message_outbox_target)?
+            .query_map(params![now_ts, limit_i64, channel], row_to_message_outbox_target)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2267,6 +2298,18 @@ impl Database {
         Ok(overall.to_string())
     }
 
+    /// A verified reconnection can end network backoff for this peer only.
+    pub fn wake_peer_outbox(&self, device_id: &str) -> Result<usize> {
+        let conn = self.lock_conn();
+        Ok(conn.execute(
+            "UPDATE message_outbox_targets SET next_retry_at = NULL
+             WHERE target_device_id = ?1 AND status = 'pending'
+               AND error_code IN ('session_unavailable', 'session_refresh', 'transport_error', 'offline')
+               AND next_retry_at IS NOT NULL",
+            params![device_id],
+        )?)
+    }
+
     /// Resets only failed targets of `client_msg_id` back to `'sending'` for retry.
     pub fn reset_failed_outbox_targets_for_retry(&self, client_msg_id: &str) -> Result<usize> {
         let mut conn = self.lock_conn();
@@ -2275,7 +2318,7 @@ impl Database {
 
         let reset = tx.execute(
             "UPDATE message_outbox_targets
-             SET status = 'sending', error_code = NULL, error_message = NULL,
+             SET status = 'sending', error_code = NULL, error_message = NULL, attempt_count = 0,
                  next_retry_at = NULL, updated_at = ?1
              WHERE client_msg_id = ?2 AND status = 'failed'",
             params![now, client_msg_id],
@@ -2301,7 +2344,43 @@ impl Database {
         receiver_device_id: &str,
         ack_json: &str,
     ) -> Result<Option<String>> {
-        let mut conn = self.lock_conn();
+        self.record_message_with_history(
+            sender_device_id,
+            client_msg_id,
+            receiver_device_id,
+            ack_json,
+            None,
+        )
+    }
+
+    pub fn message_receipt(
+        &self,
+        sender_device_id: &str,
+        client_msg_id: &str,
+        receiver_device_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .lock_conn()
+            .query_row(
+                "SELECT ack_json FROM message_dedup_receipts
+             WHERE sender_device_id = ?1 AND client_msg_id = ?2 AND receiver_device_id = ?3",
+                params![sender_device_id, client_msg_id, receiver_device_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Acknowledgements and their inbox rows must become durable together.
+    /// File transfers already persist a history row when their commit completes.
+    pub fn record_message_with_history(
+        &self,
+        sender_device_id: &str,
+        client_msg_id: &str,
+        receiver_device_id: &str,
+        ack_json: &str,
+        history: Option<&crate::db::TransferHistoryRecord>,
+    ) -> Result<Option<String>> {
+        let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = tx
             .query_row(
@@ -2328,6 +2407,23 @@ impl Database {
                 now,
             ],
         )?;
+        if let Some(row) = history {
+            tx.execute(
+                "INSERT INTO transfer_history (
+                    direction, kind, title, subtitle, peer_name, content, size_bytes, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    row.direction,
+                    row.kind,
+                    row.title,
+                    row.subtitle,
+                    row.peer_name,
+                    row.content,
+                    row.size_bytes as i64,
+                    row.created_at,
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(None)
     }
@@ -2683,7 +2779,9 @@ fn compute_overall_outbox_status(statuses: &[String]) -> &'static str {
         .count();
     let sent = statuses.iter().filter(|s| s.as_str() == "sent").count();
     let succeeded = delivered + sent;
-    if delivered == statuses.len() {
+    if statuses.iter().any(|s| s == "unknown_legacy") && !statuses.iter().any(|s| s == "failed") {
+        "unknown_legacy"
+    } else if delivered == statuses.len() {
         "delivered"
     } else if succeeded == statuses.len() {
         "sent"

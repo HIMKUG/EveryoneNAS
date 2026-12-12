@@ -9,18 +9,25 @@ import '../theme/appearance_controller.dart';
 import '../theme/neu_theme.dart';
 import '../theme/theme_reveal.dart';
 
-/// Windows 桌面端的自绘标题栏。
-///
-/// 支持居中嵌入可交互控件（如全局设备切换胶囊），并将其与右侧窗口按钮的矩形
-/// 一并回传给 Win32 原生侧作为客户区排除项，保证其余空白区域仍是原生拖动区。
+// Windows 桌面端通顶自绘标题栏。
+// 职责：承接品牌线稿与名称（片头落点坐标）、全局搜索入口、日夜切换揭示触发器和原生窗口三键。
+// 比例与排版：背景色在 NeuTokens.railWidth 处与下方通顶侧栏无缝齐平过渡；品牌区左内距 22px 视觉锚定侧栏；
+// 右侧按钮与居中搜索条精确回传 Win32 客户区排除矩形，其余区域保留原生拖动与双击最大化。
 class WindowsTitleBar extends StatefulWidget {
-  const WindowsTitleBar({super.key, this.centerWidget});
+  const WindowsTitleBar({
+    super.key,
+    this.centerWidget,
+    this.showRailSeam,
+  });
 
   /// 标题栏高度（逻辑像素），同时决定原生侧拖动条带的高度。
-  static const double height = 46.0;
+  static const double height = 54.0;
 
-  /// 居中显示的交互控件（例如全局设备切换胶囊）。
+  /// 居中显示的交互控件（例如桌面宽屏全局搜索按钮）。
   final Widget? centerWidget;
+
+  /// 是否在 [NeuTokens.railWidth] 处绘制侧栏/内容区无缝色带分界；未指定时按是否存在 [centerWidget] 推断。
+  final bool? showRailSeam;
 
   @override
   State<WindowsTitleBar> createState() => _WindowsTitleBarState();
@@ -29,6 +36,8 @@ class WindowsTitleBar extends StatefulWidget {
 class _WindowsTitleBarState extends State<WindowsTitleBar> {
   final GlobalKey _controlsKey = GlobalKey(debugLabel: 'CaptionControls');
   final GlobalKey _centerKey = GlobalKey(debugLabel: 'CaptionCenter');
+  // 全屏子路由（如远程桌面/文件中心）临时接管原生标题栏拖拽区，退出后恢复主壳控制区与搜索入口排除矩形。
+  static final _bars = <_WindowsTitleBarState>[];
   bool _maximized = false;
   double? _reportedHeight;
   List<Rect> _reportedExclusions = const <Rect>[];
@@ -36,6 +45,12 @@ class _WindowsTitleBarState extends State<WindowsTitleBar> {
   @override
   void initState() {
     super.initState();
+    _bars.add(this);
+    _activate();
+  }
+
+  void _activate() {
+    _reportedHeight = null;
     WindowChrome.attach(onMaximizedChanged: _onMaximizedChanged);
     unawaited(
       WindowChrome.isMaximized().then((value) {
@@ -47,7 +62,17 @@ class _WindowsTitleBarState extends State<WindowsTitleBar> {
 
   @override
   void dispose() {
-    WindowChrome.detach();
+    final wasActive = _bars.last == this;
+    _bars.remove(this);
+    if (wasActive && _bars.isEmpty) {
+      WindowChrome.detach();
+    } else if (wasActive) {
+      final previous = _bars.last;
+      previous._activate();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (previous.mounted) previous._syncCaptionMetrics();
+      });
+    }
     super.dispose();
   }
 
@@ -57,6 +82,7 @@ class _WindowsTitleBarState extends State<WindowsTitleBar> {
   }
 
   void _syncCaptionMetrics() {
+    if (_bars.last != this) return;
     final RenderBox? root = context.findRenderObject() as RenderBox?;
     if (root == null || !root.hasSize) return;
 
@@ -98,13 +124,21 @@ class _WindowsTitleBarState extends State<WindowsTitleBar> {
       child: Container(
         width: MediaQuery.sizeOf(context).width,
         height: WindowsTitleBar.height,
-        padding: const EdgeInsets.only(left: 14, right: 8),
+        padding: const EdgeInsets.only(left: 22, right: 8),
         decoration: BoxDecoration(
-          color: neu.chromeSurface,
-          border: Border(
-            bottom: BorderSide(color: neu.hairlineBorder, width: 1),
-          ),
-        ),
+            border: Border(
+              bottom: BorderSide(
+                color: neu.dividerSubtle.withValues(alpha: 0.45),
+              ),
+            ),
+            gradient: LinearGradient(
+                colors: [neu.chromeSurface, neu.canvas],
+                stops: List.filled(
+                    2,
+                    !(widget.showRailSeam ?? (widget.centerWidget != null))
+                        ? 0.0
+                        : NeuTokens.railWidth /
+                            MediaQuery.sizeOf(context).width))),
         child: Stack(
           alignment: Alignment.center,
           children: <Widget>[
@@ -130,9 +164,8 @@ class _WindowsTitleBarState extends State<WindowsTitleBar> {
                             icon: neu.isDark
                                 ? Icons.light_mode_outlined
                                 : Icons.dark_mode_outlined,
-                            label: neu.isDark
-                                ? '切换到日间模式'
-                                : '切换到夜间模式',
+                            label: neu.isDark ? '切换到日间模式' : '切换到夜间模式',
+                            isAppControl: true,
                             onPressed: () {
                               final nextMode = neu.isDark
                                   ? ThemeModePreference.light
@@ -195,6 +228,7 @@ class _CaptionButton extends StatefulWidget {
     required this.onPressed,
     this.iconSize = 16,
     this.destructive = false,
+    this.isAppControl = false,
   });
 
   final IconData icon;
@@ -202,12 +236,18 @@ class _CaptionButton extends StatefulWidget {
   final VoidCallback onPressed;
   final double iconSize;
   final bool destructive;
+  final bool isAppControl;
 
   @override
   State<_CaptionButton> createState() => _CaptionButtonState();
 }
 
 class _CaptionButtonState extends State<_CaptionButton> {
+  // 尺寸例外（四段式）：
+  // 默认规则：桌面可点控件最小高度为 36px（medium）；
+  // 这里为何偏离：遵循 Windows 11 标题栏窗口控制按钮惯例，42×32 在 54px 标题栏内保留上下呼吸留白；
+  // 只在什么条件生效：仅 Windows 桌面无边框标题栏的窗口三键与日夜切换按钮；
+  // 怎样确认没有误伤：所有按钮均纳入 Win32 客户区排除矩形且支持键盘 Tab/Enter/Space 与完整 Tooltip。
   static const double _buttonWidth = 42;
   static const double _buttonHeight = 32;
   static const Offset _destructivePressedOffset = Offset(0, 1);
@@ -251,9 +291,11 @@ class _CaptionButtonState extends State<_CaptionButton> {
   Color _background(NeuTheme neu) {
     if (widget.destructive) {
       if (_pressed) {
-        return neu.isDark ? const Color(0xFFA82317) : const Color(0xFFC42B1C);
+        return const Color(0xFFA82317);
       }
-      if (_hovered) return neu.danger;
+      if (_hovered) {
+        return const Color(0xFFC42B1C);
+      }
       return Colors.transparent;
     }
     if (_pressed) return neu.surfacePressed;
@@ -262,7 +304,8 @@ class _CaptionButtonState extends State<_CaptionButton> {
   }
 
   Color _foreground(NeuTheme neu) {
-    if (widget.destructive && (_hovered || _pressed)) return neu.onAccent;
+    // 窗口关闭键悬停/按压使用高对比深红底配纯白图标（对比度 ≥5.5:1），避免暗色/浅色皮肤下前景色翻转发糊。
+    if (widget.destructive && (_hovered || _pressed)) return Colors.white;
     return neu.textSecondary;
   }
 
@@ -272,7 +315,7 @@ class _CaptionButtonState extends State<_CaptionButton> {
     final Duration duration = NeuMotion.resolveState(context);
     final bool reduceMotion = NeuMotion.isReduced(context);
     final Offset pressedOffset =
-        widget.destructive && _hovered && !_pressed && !reduceMotion
+        widget.destructive && _pressed && !reduceMotion
             ? _destructivePressedOffset
             : Offset.zero;
 
@@ -286,7 +329,9 @@ class _CaptionButtonState extends State<_CaptionButton> {
           focusNode: _focusNode,
           onKeyEvent: _handleKey,
           child: MouseRegion(
-            cursor: SystemMouseCursors.basic,
+            cursor: widget.isAppControl
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
             onEnter: (_) => setState(() => _hovered = true),
             onExit: (_) => setState(() {
               _hovered = false;

@@ -126,11 +126,31 @@ impl ReconnectController {
     pub fn spawn_peer_loop(&self, target: ReconnectTarget) -> tokio::task::JoinHandle<()> {
         let ctrl = self.clone();
         tokio::spawn(async move {
-            ctrl.run_peer_state_machine(target).await;
+            ctrl.run_peer_state_machine(target, None).await;
         })
     }
 
-    async fn run_peer_state_machine(&self, target: ReconnectTarget) {
+    /// A public relay can accept TCP even when the NAS is offline. Probe the
+    /// pinned device through the same HTTPS origin used by transfer clients.
+    pub fn spawn_https_peer_loop(
+        &self,
+        target: ReconnectTarget,
+        client: reqwest::Client,
+        origin: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let ctrl = self.clone();
+        tokio::spawn(async move {
+            let url = format!("{origin}/api/system/status");
+            ctrl.run_peer_state_machine(target, Some((client, url)))
+                .await;
+        })
+    }
+
+    async fn run_peer_state_machine(
+        &self,
+        target: ReconnectTarget,
+        https: Option<(reqwest::Client, String)>,
+    ) {
         let mut attempt: usize = 0;
         let mut was_connected = false;
 
@@ -147,7 +167,18 @@ impl ReconnectController {
             }
 
             let active_addr = target.current_addr();
-            if probe_tcp(active_addr).await {
+            let connected = match &https {
+                Some((client, url)) => client
+                    .head(url)
+                    .send()
+                    .await
+                    .ok()
+                    // The status route requires a cookie. A 401 from a TLS-authenticated
+                    // NAS is sufficient to establish reachability without sending one.
+                    .and_then(|response| response.remote_addr()),
+                None => probe_tcp(active_addr).await.then_some(active_addr),
+            };
+            if let Some(active_addr) = connected {
                 if !was_connected {
                     info!(
                         device_id = %target.device_id,
@@ -164,7 +195,7 @@ impl ReconnectController {
 
                 tokio::select! {
                     _ = time::sleep(HEALTH_CHECK_INTERVAL) => {}
-                    _ = self.wake.notified() => {}
+                    _ = &mut wake_notified => {}
                 }
             } else {
                 let delay = backoff_delay_with_jitter(attempt);
@@ -195,7 +226,7 @@ impl ReconnectController {
 
                 tokio::select! {
                     _ = time::sleep(delay) => {}
-                    _ = self.wake.notified() => {
+                    _ = &mut wake_notified => {
                         // 网络恢复或开关切换时重置退避计数，避免卡在 30s 窗口。
                         attempt = 0;
                     }

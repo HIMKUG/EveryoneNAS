@@ -3,12 +3,15 @@
 #include <flutter/standard_method_codec.h>
 #include <shobjidl.h>
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
 
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 namespace {
 
@@ -202,6 +205,48 @@ bool FlutterWindow::OnCreate() {
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
         const std::string& method = call.method_name();
+        if (method == "pendingShared") {
+          const auto args = GetCommandLineArguments();
+          if (args.size() == 2 && args[0] == "--share") {
+            result->Success(flutter::EncodableValue(args[1]));
+          } else {
+            result->Success();
+          }
+          return;
+        }
+        if (method == "sendTo") {
+          wchar_t path[MAX_PATH]{};
+          wchar_t exe[32768]{};
+          ComPtrGuard<IShellLinkW> shortcut;
+          ComPtrGuard<IPersistFile> file;
+          if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_SENDTO, nullptr, 0, path))
+              && GetModuleFileNameW(nullptr, exe, 32768) > 0
+              && SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_IShellLinkW, reinterpret_cast<void**>(shortcut.Put())))
+              && SUCCEEDED(shortcut.Get()->SetPath(exe))
+              && SUCCEEDED(shortcut.Get()->SetArguments(L"--share"))
+              && SUCCEEDED(shortcut.Get()->QueryInterface(IID_IPersistFile,
+                     reinterpret_cast<void**>(file.Put())))
+              && SUCCEEDED(file.Get()->Save((std::wstring(path) + L"\\EveryoneNAS.lnk").c_str(), TRUE))) {
+            result->Success();
+          } else {
+            result->Error("shortcut", "Unable to install SendTo shortcut");
+          }
+          return;
+        }
+        if (method == "openViewer") {
+          const auto* url = std::get_if<std::string>(call.arguments());
+          if (url && url->rfind("http://127.0.0.1:", 0) == 0) {
+            const auto value = Utf8ToWide(*url);
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
+                value.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) {
+              result->Success();
+              return;
+            }
+          }
+          result->Error("viewer", "Could not open local viewer");
+          return;
+        }
         if (method == "pickDirectory") {
           const auto title_utf8 = ExtractTitleArg(call);
           const std::wstring title = title_utf8
@@ -358,6 +403,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_COPYDATA: {
+      const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+      if (data && data->dwData == 0x454E4153 && data->cbData > 0 &&
+          data->cbData < 32768 && data->lpData && keep_alive_channel_) {
+        auto path = std::string(static_cast<const char*>(data->lpData), data->cbData);
+        keep_alive_channel_->InvokeMethod("sharedFile",
+            std::make_unique<flutter::EncodableValue>(path));
+        return TRUE;
+      }
+      break;
+    }
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

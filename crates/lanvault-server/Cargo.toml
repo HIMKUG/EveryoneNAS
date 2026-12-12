@@ -8,7 +8,9 @@ license.workspace = true
 default = []
 
 [dependencies]
+base64 = "0.22"
 lanvault-core = { path = "../lanvault-core" }
+lanvault-relay = { path = "../lanvault-relay" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,6 +28,7 @@ futures-util = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
+socket2 = "0.6"
 
 [dev-dependencies]
 lanvault-client = { path = "../lanvault-client" }

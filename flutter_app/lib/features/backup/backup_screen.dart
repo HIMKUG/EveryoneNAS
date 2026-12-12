@@ -1,33 +1,62 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/lanvault_bridge.dart';
 import '../../bridge/system_env_helper.dart';
+import '../../theme/nav_icons.dart';
 import '../../theme/neu_theme.dart';
 import '../../theme/neu_toast.dart';
-import '../../theme/motion_slide.dart';
+import '../../widgets/workspace_controls.dart';
 import '../snapshots/snapshots_screen.dart';
 
-/// 3. 备份页：
-/// - 右上角 `+ 新建备份任务` 按钮（弹窗支持双端目录选择）
-/// - 顶部摘要区：左为实时“备份状态”进度卡，右为“增量备份 (FastCDC)”与“备份策略 (GFS 7/4/12)”卡片
-/// - 设备组备份与镜像同步规则（v2 Group Rules）：支持差异备份 / 镜像同步、登记本机镜像目录与强制执行前变更预览
-/// - 传统备份任务列表：暖金文件夹图标 + 实时启停开关（toggle_sync_rule）+ 立即扫描 + 删除
-/// - 底部折叠主/备异盘存储目录配置卡（保留同卷冲突校验）
+// 备份页（含本机备份任务、设备组同步、备份位置与嵌入式历史版本/校验入口）。
+// 主任务：管理哪些本机目录参与备份、就地切换单条规则调度策略（实时/每日/手动）、
+// 控制单条开关或全局暂停策略，并核对聚合同步进度。
+// 交互边界：
+// 1. 调度计划使用带下拉箭头的 WorkspaceActionTrigger，区别于静态状态徽章；
+// 2. 全局暂停影响所有监听/重连/心跳，与单条规则开关严格分层展示；
+// 3. 实时进度明确标注为“聚合进度”，不误归于单条规则。
 class BackupScreen extends StatefulWidget {
-  const BackupScreen({super.key, required this.bridge, this.subTabNotifier});
+  const BackupScreen({
+    super.key,
+    required this.bridge,
+    this.subTabNotifier,
+    this.inspectRuleIdNotifier,
+  });
 
   final LanVaultBridge bridge;
   final ValueNotifier<int>? subTabNotifier;
+  final ValueNotifier<String?>? inspectRuleIdNotifier;
 
   @override
   State<BackupScreen> createState() => _BackupScreenState();
 }
 
 class _BackupScreenState extends State<BackupScreen> {
+  static const List<WorkspaceMenuChoice<String>> _scheduleChoices =
+      <WorkspaceMenuChoice<String>>[
+    WorkspaceMenuChoice<String>(
+      value: 'realtime',
+      label: '实时 · 增量',
+      subtitle: '检测到文件变化后自动增量上传',
+    ),
+    WorkspaceMenuChoice<String>(
+      value: 'daily',
+      label: '每日 · 增量',
+      subtitle: '按每日计划执行一次增量扫描',
+    ),
+    WorkspaceMenuChoice<String>(
+      value: 'manual',
+      label: '手动',
+      subtitle: '仅在手动点击“立即扫描”时备份',
+    ),
+  ];
+
   int _subTab = 0;
+  String? _selectedRuleId;
   List<SyncRuleModel> _folders = const <SyncRuleModel>[];
   List<GroupRuleViewModel> _groupRules = const <GroupRuleViewModel>[];
   List<DeviceGroupViewModel> _deviceGroups = const <DeviceGroupViewModel>[];
@@ -36,6 +65,7 @@ class _BackupScreenState extends State<BackupScreen> {
 
   final Set<String> _scanningRuleIds = <String>{};
   final Set<String> _togglingRuleIds = <String>{};
+  final Set<String> _schedulingRuleIds = <String>{};
   final Set<String> _syncingGroupRuleIds = <String>{};
   final Set<String> _togglingGroupRuleIds = <String>{};
   final Set<String> _previewingGroupRuleIds = <String>{};
@@ -53,11 +83,10 @@ class _BackupScreenState extends State<BackupScreen> {
   bool _hasLoadedOnce = false;
   bool _loadFailed = false;
   bool _savingTargets = false;
-  bool _storageExpanded = false;
+
   bool _syncPaused = false;
   bool _togglingGlobalPause = false;
 
-  final ScrollController _scrollController = ScrollController();
   final TextEditingController _primaryDirController = TextEditingController();
   final TextEditingController _fallbackDirController = TextEditingController();
   late final Listenable _targetControllersListenable;
@@ -66,9 +95,10 @@ class _BackupScreenState extends State<BackupScreen> {
   void initState() {
     super.initState();
     if (widget.subTabNotifier != null) {
-      _subTab = widget.subTabNotifier!.value;
+      _subTab = widget.subTabNotifier!.value.clamp(0, 6);
       widget.subTabNotifier!.addListener(_onExternalSubTab);
     }
+    widget.inspectRuleIdNotifier?.addListener(_onExternalInspectRule);
     _targetControllersListenable = Listenable.merge(<Listenable>[
       _primaryDirController,
       _fallbackDirController,
@@ -80,12 +110,29 @@ class _BackupScreenState extends State<BackupScreen> {
   @override
   void dispose() {
     widget.subTabNotifier?.removeListener(_onExternalSubTab);
+    widget.inspectRuleIdNotifier?.removeListener(_onExternalInspectRule);
     _syncSub?.cancel();
     _latestSyncNotifier.dispose();
-    _scrollController.dispose();
+
     _primaryDirController.dispose();
     _fallbackDirController.dispose();
     super.dispose();
+  }
+
+  void _onExternalInspectRule() {
+    final ruleId = widget.inspectRuleIdNotifier?.value;
+    if (ruleId == null || !mounted) return;
+    widget.inspectRuleIdNotifier?.value = null;
+    setState(() {
+      _selectedRuleId = ruleId;
+      _subTab = 0;
+    });
+    final match = _folders.where((f) => f.ruleId == ruleId).firstOrNull;
+    if (match != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_inspectRule(match));
+      });
+    }
   }
 
   void _subscribeSync() {
@@ -157,6 +204,13 @@ class _BackupScreenState extends State<BackupScreen> {
         _hasLoadedOnce = true;
         _loadFailed = false;
       });
+      if (_selectedRuleId != null &&
+          !rules.any((r) => r.ruleId == _selectedRuleId)) {
+        setState(() => _selectedRuleId = null);
+      }
+      if (widget.inspectRuleIdNotifier?.value != null) {
+        _onExternalInspectRule();
+      }
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -196,7 +250,8 @@ class _BackupScreenState extends State<BackupScreen> {
           builder: (context, setDialogState) {
             return NeuDialog(
               title: '登记本机镜像目录',
-              subtitle: '镜像同步仅允许写入已显式登记的本机目标目录，不支持符号链接。',
+              showCloseButton: !submitting,
+              subtitle: '指定允许镜像写入的本机位置，请选择真实目录。',
               maxWidth: 480,
               actions: <Widget>[
                 NeuButton(
@@ -247,7 +302,7 @@ class _BackupScreenState extends State<BackupScreen> {
                       Expanded(
                         child: NeuInsetField(
                           controller: pathController,
-                          label: '本机目标目录路径',
+                          label: '镜像写入位置',
                           hint: Platform.isAndroid
                               ? '/storage/emulated/0/LanVaultMirror'
                               : r'D:\LanVaultMirror',
@@ -337,8 +392,8 @@ class _BackupScreenState extends State<BackupScreen> {
                                       }
                                       setDialogState(() => submitting = true);
                                       try {
-                                        await widget.bridge
-                                            .revokeMirrorRoot(root.mirrorRootId);
+                                        await widget.bridge.revokeMirrorRoot(
+                                            root.mirrorRootId);
                                         if (!dialogContext.mounted) return;
                                         changed = true;
                                         setDialogState(() {
@@ -355,7 +410,8 @@ class _BackupScreenState extends State<BackupScreen> {
                                         );
                                       } catch (err) {
                                         if (!dialogContext.mounted) return;
-                                        setDialogState(() => submitting = false);
+                                        setDialogState(
+                                            () => submitting = false);
                                         NeuToast.error(
                                           dialogContext,
                                           '撤销失败：${LanVaultBridge.formatUserError(err)}',
@@ -578,6 +634,11 @@ class _BackupScreenState extends State<BackupScreen> {
     SyncRuleModel folder,
     String scheduleMode,
   ) async {
+    if (_schedulingRuleIds.contains(folder.ruleId) ||
+        folder.scheduleMode == scheduleMode) {
+      return;
+    }
+    setState(() => _schedulingRuleIds.add(folder.ruleId));
     try {
       final applied = await widget.bridge.setSyncRuleSchedule(
         ruleId: folder.ruleId,
@@ -585,6 +646,7 @@ class _BackupScreenState extends State<BackupScreen> {
       );
       if (!mounted) return;
       setState(() {
+        _schedulingRuleIds.remove(folder.ruleId);
         _folders = _folders
             .map(
               (r) => r.ruleId == folder.ruleId
@@ -593,14 +655,187 @@ class _BackupScreenState extends State<BackupScreen> {
             )
             .toList(growable: false);
       });
-      NeuToast.success(context, '已更新调度策略');
+      NeuToast.success(context,
+          '已将「${SystemEnvHelper.folderDisplayName(folder.localDir)}」调整为 ${_scheduleLabel(applied)}');
     } catch (err) {
       if (!mounted) return;
+      setState(() => _schedulingRuleIds.remove(folder.ruleId));
       NeuToast.error(
         context,
-        '更新调度策略失败：${LanVaultBridge.formatUserError(err)}',
+        '更新调度策略失败（已保持原计划）：${LanVaultBridge.formatUserError(err)}',
       );
     }
+  }
+
+  String _scheduleLabel(String mode) => switch (mode) {
+        'daily' => '每日 · 增量',
+        'manual' => '手动',
+        _ => '实时 · 增量',
+      };
+
+  // 单条备份规则检查器：点击任务行或从总览跳转时打开，展示完整可复制路径、
+  // 目标存储池、独立开关与全局暂停区别说明、就地调度切换及危险删除分区。
+  Future<void> _inspectRule(SyncRuleModel initial) async {
+    setState(() => _selectedRuleId = initial.ruleId);
+    final displayName = SystemEnvHelper.folderDisplayName(initial.localDir);
+
+    final vaults = Future.sync(widget.bridge.listVaults)
+        .onError((Object _, StackTrace stack) => const <VaultSummaryModel>[]);
+    await showInspector<void>(context, displayName, (ctx) {
+      return StatefulBuilder(
+        builder: (ctx, setInspectorState) {
+          final current =
+              _folders.where((r) => r.ruleId == initial.ruleId).firstOrNull ??
+                  initial;
+          final n = NeuTheme.of(ctx);
+          final t = Theme.of(ctx).textTheme;
+          final isScheduling = _schedulingRuleIds.contains(current.ruleId);
+          final isToggling = _togglingRuleIds.contains(current.ruleId);
+          final isScanning = _scanningRuleIds.contains(current.ruleId);
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: <Widget>[
+                  NeuStatusBadge(
+                    label: current.enabled ? '规则已启用' : '规则已暂停',
+                    tone: current.enabled
+                        ? NeuStatusTone.healthy
+                        : NeuStatusTone.neutral,
+                  ),
+                  if (_syncPaused)
+                    const NeuStatusBadge(
+                      label: '全局自动备份已暂停',
+                      tone: NeuStatusTone.warning,
+                    ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (_syncPaused) ...<Widget>[
+                const WorkspaceStatusBanner(
+                  tone: NeuStatusTone.warning,
+                  message: '全局自动备份处于暂停状态时，即使本条规则已启用也不会自动触发扫描。',
+                ),
+                const SizedBox(height: 16),
+              ],
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text('本地来源路径', style: t.labelMedium),
+                        const SizedBox(height: 4),
+                        SelectableText(current.localDir, style: t.bodyMedium),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  NeuButton(
+                    size: ControlSize.small,
+                    label: '复制',
+                    onPressed: () async {
+                      await Clipboard.setData(
+                          ClipboardData(text: current.localDir));
+                      if (ctx.mounted) NeuToast.success(ctx, '已复制源文件夹路径');
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              FutureBuilder<List<VaultSummaryModel>>(
+                future: vaults,
+                builder: (_, snapshot) {
+                  final id = current.targetVaultId;
+                  final match =
+                      snapshot.data?.where((v) => v.vaultId == id).firstOrNull;
+                  return NeuKeyValueRow(
+                      label: '目标存储池',
+                      value: match?.name ??
+                          (id == 'default' ? '默认存储池' : '存储池 ID：$id'));
+                },
+              ),
+              NeuKeyValueRow(
+                label: '规则编号',
+                value: current.ruleId,
+              ),
+              Divider(height: 24, color: n.dividerSubtle),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text('备份计划', style: t.titleSmall),
+                        const SizedBox(height: 2),
+                        Text('更改后立即写入本机备份策略', style: t.bodySmall),
+                      ],
+                    ),
+                  ),
+                  WorkspaceActionTrigger<String>(
+                    value: current.scheduleMode,
+                    label: current.scheduleLabel,
+                    loading: isScheduling,
+                    choices: _scheduleChoices,
+                    onSelected: (mode) async {
+                      final pending = _changeRuleSchedule(current, mode);
+                      setInspectorState(() {});
+                      await pending;
+                      if (ctx.mounted) setInspectorState(() {});
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              NeuSwitch(
+                title: '启用此备份规则',
+                subtitle: '关闭后仅停用当前文件夹，不影响其他备份任务。',
+                value: current.enabled,
+                onChanged: isToggling
+                    ? null
+                    : (val) async {
+                        final pending = _toggleRule(current, val);
+                        setInspectorState(() {});
+                        await pending;
+                        if (ctx.mounted) setInspectorState(() {});
+                      },
+              ),
+              const SizedBox(height: 18),
+              NeuButton(
+                label: isScanning ? '正在触发扫描…' : '立即增量扫描',
+                icon: Icons.play_arrow_rounded,
+                tone: NeuButtonTone.primary,
+                loading: isScanning,
+                expanded: true,
+                onPressed: isScanning
+                    ? null
+                    : () async {
+                        final pending = _triggerRuleScan(current);
+                        setInspectorState(() {});
+                        await pending;
+                        if (ctx.mounted) setInspectorState(() {});
+                      },
+              ),
+              const SizedBox(height: 20),
+              Divider(height: 1, color: n.dividerSubtle),
+              const SizedBox(height: 16),
+              NeuButton(
+                label: '删除备份任务',
+                icon: Icons.delete_outline_rounded,
+                tone: NeuButtonTone.danger,
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _removeFolder(current);
+                },
+              ),
+            ],
+          );
+        },
+      );
+    });
   }
 
   Future<void> _toggleRule(SyncRuleModel folder, bool nextEnabled) async {
@@ -660,7 +895,8 @@ class _BackupScreenState extends State<BackupScreen> {
     final confirmed = await confirmDestructive(
       context,
       title: '删除备份任务',
-      body: '将停止对 ${SystemEnvHelper.folderDisplayName(folder.localDir)} 的自动备份保护，'
+      body:
+          '将停止对 ${SystemEnvHelper.folderDisplayName(folder.localDir)} 的自动备份保护，'
           '已在目标设备上的历史快照不受影响。此操作不可撤销。',
     );
     if (!confirmed || !mounted) return;
@@ -775,217 +1011,190 @@ class _BackupScreenState extends State<BackupScreen> {
     };
   }
 
+  static const _sections = <int, String>{
+    0: '备份任务',
+    2: '设备组同步',
+    3: '备份目录',
+    1: '历史版本',
+    4: '版本归档',
+    5: '修复校验',
+    6: '恢复记录',
+  };
+
+  @override
+  void didUpdateWidget(covariant BackupScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.inspectRuleIdNotifier != widget.inspectRuleIdNotifier) {
+      oldWidget.inspectRuleIdNotifier?.removeListener(_onExternalInspectRule);
+      widget.inspectRuleIdNotifier?.addListener(_onExternalInspectRule);
+    }
+    if (oldWidget.subTabNotifier != widget.subTabNotifier) {
+      oldWidget.subTabNotifier?.removeListener(_onExternalSubTab);
+      widget.subTabNotifier?.addListener(_onExternalSubTab);
+      _subTab = widget.subTabNotifier?.value.clamp(0, 6) ?? _subTab;
+    }
+  }
+
   void _onExternalSubTab() {
     if (!mounted || widget.subTabNotifier == null) return;
-    final next = widget.subTabNotifier!.value.clamp(0, 1);
-    if (next != _subTab) {
-      setState(() => _subTab = next);
-    }
+    final next = widget.subTabNotifier!.value.clamp(0, 6);
+    if (next != _subTab) setState(() => _subTab = next);
   }
 
   @override
   Widget build(BuildContext context) {
-    final isWide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
-
+    final wide = MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide;
+    final compact = !wide || widget.subTabNotifier == null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            isWide ? NeuSpace.lg : NeuSpace.md,
-            isWide ? NeuSpace.lg : NeuSpace.sm,
-            isWide ? NeuSpace.lg : NeuSpace.md,
-            NeuSpace.sm,
-          ),
-          child: NeuPageContainer(
-            child: Row(
-              children: <Widget>[
-                if (isWide) ...<Widget>[
-                  Text(
-                    '备份',
-                    style: Theme.of(context)
-                        .textTheme
-                        .headlineSmall
-                        ?.copyWith(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(width: 20),
+      children: [
+        if (compact)
+          Padding(
+              padding: EdgeInsets.fromLTRB(
+                  wide ? 24 : 16, wide ? 18 : 10, wide ? 24 : 16, 0),
+              child: NeuDropdown<int>(
+                label: '备份视图',
+                prefixIcon: Icons.layers_outlined,
+                value: _subTab,
+                options: [
+                  for (final item in _sections.entries)
+                    NeuDropdownOption<int>(value: item.key, label: item.value)
                 ],
-                isWide
-                    ? SizedBox(
-                        width: 240,
-                        child: NeuSegmentedControl<int>(
-                          semanticLabel: '备份视角切换',
-                          value: _subTab,
-                          onChanged: (v) {
-                            setState(() => _subTab = v);
-                            widget.subTabNotifier?.value = v;
-                          },
-                          segments: const <NeuSegment<int>>[
-                            NeuSegment<int>(value: 0, label: '备份任务'),
-                            NeuSegment<int>(value: 1, label: '历史版本'),
-                          ],
-                        ),
-                      )
-                    : Expanded(
-                        child: NeuSegmentedControl<int>(
-                          semanticLabel: '备份视角切换',
-                          value: _subTab,
-                          onChanged: (v) {
-                            setState(() => _subTab = v);
-                            widget.subTabNotifier?.value = v;
-                          },
-                          segments: const <NeuSegment<int>>[
-                            NeuSegment<int>(value: 0, label: '备份任务'),
-                            NeuSegment<int>(value: 1, label: '历史版本'),
-                          ],
-                        ),
-                      ),
-                if (isWide) const Spacer(),
-              ],
-            ),
-          ),
-        ),
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() => _subTab = value);
+                  widget.subTabNotifier?.value = value;
+                },
+              )),
         Expanded(
-          child: SlideSwitchViewport(
-            index: _subTab,
-            axis: Axis.horizontal,
-            keepAlive: true,
-            children: <Widget>[
-              _buildTasksTab(context, isWide),
-              SnapshotsScreen(bridge: widget.bridge, embedded: true),
-            ],
-          ),
+          child: switch (_subTab) {
+            0 || 2 || 3 => _buildTasksTab(context, wide),
+            _ => SnapshotsScreen(
+                bridge: widget.bridge,
+                section: _subTab,
+                viewSelector: _viewSelector(wide)),
+          },
         ),
       ],
     );
   }
 
-  Widget _buildTasksTab(BuildContext context, bool isWide) {
-    final textTheme = Theme.of(context).textTheme;
+  Widget? _viewSelector(bool wide) {
+    if (!wide ||
+        widget.subTabNotifier == null ||
+        !const [0, 1, 2, 4].contains(_subTab)) {
+      return null;
+    }
+    return Row(children: [
+      SizedBox(
+          width: 258,
+          child: NeuSegmentedControl<int>(
+              semanticLabel: [1, 4].contains(_subTab) ? '历史版本' : '备份',
+              value: _subTab,
+              onChanged: (value) => widget.subTabNotifier!.value = value,
+              segments: [1, 4].contains(_subTab)
+                  ? const [
+                      NeuSegment(value: 1, label: '备份快照'),
+                      NeuSegment(value: 4, label: '文件版本')
+                    ]
+                  : const [
+                      NeuSegment(value: 0, label: '备份任务'),
+                      NeuSegment(value: 2, label: '设备组同步')
+                    ])),
+      const Spacer(),
+      if ([1, 4].contains(_subTab))
+        NeuButton(
+            size: ControlSize.small,
+            icon: Icons.restore_page_outlined,
+            onPressed: () => showInspector<void>(
+                context,
+                '恢复记录',
+                (ctx) => SnapshotsScreen(
+                    bridge: widget.bridge, embedded: true, section: 6),
+                scroll: false),
+            label: '恢复记录')
+      else
+        NeuButton(
+            size: ControlSize.small,
+            icon: Icons.folder_open_outlined,
+            onPressed: () => showInspector<void>(
+                context,
+                '备份位置',
+                (ctx) => _buildStorageConfigCard(
+                    ctx, MediaQuery.sizeOf(ctx).width >= 520,
+                    inDrawer: true)),
+            label: '备份位置'),
+    ]);
+  }
 
-    final list = SingleChildScrollView(
-      controller: _scrollController,
-      padding: EdgeInsets.fromLTRB(
-        isWide ? NeuSpace.lg : NeuSpace.md,
-        isWide ? NeuSpace.lg : NeuSpace.md,
-        isWide ? NeuSpace.lg : NeuSpace.md,
-        isWide ? NeuSpace.lg : 104,
-      ),
+  Widget _buildTasksTab(BuildContext context, bool isWide) {
+    return SingleChildScrollView(
+      key: PageStorageKey('backup_$_subTab'),
+      primary: false,
+      padding: EdgeInsets.all(WorkspaceSpacing.page(context)),
       child: NeuPageContainer(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-        if (isWide) ...<Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  '管理设备组同步规则、镜像目录与传统备份任务',
-                  style: textTheme.bodySmall,
-                ),
-              ),
-              const SizedBox(width: NeuSpace.sm),
-              NeuButton(
-                label: '新建备份任务',
-                icon: Icons.add_rounded,
-                tone: NeuButtonTone.primary,
-                onPressed: _openCreateTaskDialog,
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-        ] else
-          const SizedBox(height: 8),
-        ValueListenableBuilder<SyncProgressEvent?>(
-          valueListenable: _latestSyncNotifier,
-          builder: (context, sync, _) {
-            final dedupPct = ((sync?.dedupRatio ?? 0.0) * 100).round();
-            if (isWide) {
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Expanded(
-                    flex: 12,
-                    child: _buildBackupStatusCard(context, sync),
-                  ),
-                  const SizedBox(width: NeuSpace.md),
-                  Expanded(
-                    flex: 8,
-                    child: Column(
-                      children: <Widget>[
-                        _buildFeatureMiniCard(
-                          context,
-                          icon: Icons.grid_view_rounded,
-                          title: '增量备份 (FastCDC)',
-                          subtitle: sync != null && sync.totalChunks > 0
-                              ? '实时去重率 $dedupPct% · 跳过 ${sync.chunksDeduplicated} 块'
-                              : '动态分块去重 · 等待首次扫描统计',
-                        ),
-                        const SizedBox(height: 12),
-                        _buildFeatureMiniCard(
-                          context,
-                          icon: Icons.event_repeat_rounded,
-                          title: '备份策略 (GFS 7/4/12)',
-                          subtitle: '自动保留 7 日 / 4 周 / 12 月历史快照',
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-            }
-            return Column(
-              children: <Widget>[
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        NeuPageHeader(
+            title: isWide ? _sections[_subTab]! : null,
+            subtitle: switch (_subTab) {
+              2 => '为一组设备设置差异备份或单向镜像。',
+              3 => '设置主备份位置，也可在另一块盘上留一份副本。',
+              _ =>
+                '${_folders.where((f) => f.enabled).length} 个文件夹已启用 · 共 ${_folders.length} 个任务',
+            },
+            actions: [
+              if (_subTab == 0)
+                NeuButton(
+                    label: isWide ? '新建备份任务' : '新建任务',
+                    semanticLabel: '新建备份任务',
+                    icon: Icons.add_rounded,
+                    tone: NeuButtonTone.primary,
+                    onPressed: _openCreateTaskDialog)
+              else
+                IconButton(
+                    tooltip: '刷新',
+                    onPressed: _loading ? null : _loadData,
+                    icon: const Icon(Icons.refresh_rounded, size: 19)),
+            ]),
+        if (_viewSelector(isWide) case final selector?) ...[
+          const SizedBox(height: 16),
+          selector,
+        ],
+        const SizedBox(height: 20),
+        if (_subTab == 0) ...[
+          ValueListenableBuilder<SyncProgressEvent?>(
+            valueListenable: _latestSyncNotifier,
+            builder: (context, sync, _) =>
                 _buildBackupStatusCard(context, sync),
-                const SizedBox(height: 12),
-                _buildFeatureMiniCard(
-                  context,
-                  icon: Icons.grid_view_rounded,
-                  title: '增量备份 (FastCDC)',
-                  subtitle: sync != null && sync.totalChunks > 0
-                      ? '实时去重率 $dedupPct% · 跳过 ${sync.chunksDeduplicated} 块'
-                      : '动态分块去重 · 等待首次扫描统计',
-                ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: NeuSpace.md),
-        _buildTaskListCard(context, isWide),
-        const SizedBox(height: NeuSpace.md),
-        _buildGroupRulesSection(context, isWide),
-        const SizedBox(height: NeuSpace.md),
-        _buildStorageConfigCard(context, isWide),
-          ],
-        ),
-      ),
-    );
-    if (isWide) return list;
-    return Stack(
-      children: <Widget>[
-        list,
-        Positioned(
-          right: 18,
-          bottom: 18,
-          child: _TactileCircleFab(
-            onPressed: _openCreateTaskDialog,
-            semanticLabel: '新建备份任务',
           ),
-        ),
-      ],
+          const SizedBox(height: 18),
+          _buildTaskListCard(context, isWide),
+        ] else if (_subTab == 2)
+          _buildGroupRulesSection(context, isWide)
+        else if (_loading && !_hasLoadedOnce)
+          const NeuSkeletonCard(rows: 3)
+        else if (_loadFailed)
+          NeuEmptyState(
+              icon: Icons.cloud_off_outlined,
+              title: '无法读取备份目录',
+              subtitle: '请检查本机服务后重试。',
+              action: NeuButton(label: '重新加载', onPressed: _loadData))
+        else
+          _buildStorageConfigCard(context, isWide),
+      ])),
     );
   }
 
   Widget _buildGroupRulesSection(BuildContext context, bool isWide) {
     final textTheme = Theme.of(context).textTheme;
-    final neu = NeuTheme.of(context);
     final activeMirrorCount = _mirrorRoots.where((r) => r.isActive).length;
 
     return Semantics(
       container: true,
       label: '设备组备份与镜像同步规则',
-      child: NeuCard(
-        padding: const EdgeInsets.all(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -1004,11 +1213,11 @@ class _BackupScreenState extends State<BackupScreen> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: <Widget>[
                         Text(
-                          '设备组备份与镜像同步规则 (${_groupRules.length})',
+                          '同步规则  ${_groupRules.length}',
                           style: textTheme.titleMedium,
                         ),
                         NeuStatusBadge(
-                          label: '已登记镜像根 $activeMirrorCount',
+                          label: '镜像目录 $activeMirrorCount',
                           tone: NeuStatusTone.neutral,
                           showDot: false,
                         ),
@@ -1016,7 +1225,7 @@ class _BackupScreenState extends State<BackupScreen> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '按设备组配置差异备份或单向镜像同步，启用镜像前强制预览变更',
+                      '镜像启用前需预览变更',
                       style: textTheme.bodySmall,
                     ),
                   ],
@@ -1043,17 +1252,9 @@ class _BackupScreenState extends State<BackupScreen> {
               ],
             ),
             const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              decoration: BoxDecoration(
-                color: neu.insetSurface,
-                borderRadius: const BorderRadius.all(Radius.circular(10)),
-                border: Border.all(color: neu.hairlineBorder),
-              ),
-              child: Text(
-                '镜像同步范围说明：仅同步常规文件、空目录及平台可表示的修改时间（mtime）；符号链接（symlink）与特殊文件不支持同步。',
-                style: textTheme.bodySmall,
-              ),
+            const WorkspaceStatusBanner(
+              tone: NeuStatusTone.neutral,
+              message: '镜像模式支持普通文件、空目录与兼容修改时间，不支持符号链接和特殊文件；启用前须确认变更预览。',
             ),
             const SizedBox(height: 14),
             if (_loading && !_hasLoadedOnce && _groupRules.isEmpty)
@@ -1073,7 +1274,7 @@ class _BackupScreenState extends State<BackupScreen> {
               const NeuEmptyState(
                 icon: Icons.hub_outlined,
                 title: '暂无设备组同步规则',
-                subtitle: '点击“新建组规则”选择设备组、源目录及差异备份 / 镜像同步模式。',
+                subtitle: '选择设备组、源文件夹和目标成员，即可开始同步。',
               )
             else
               Column(
@@ -1111,8 +1312,7 @@ class _BackupScreenState extends State<BackupScreen> {
       label: '组规则 ${rule.name}，${rule.modeLabel}，$srcName 到 $targetNames',
       child: NeuCard(
         key: ValueKey<String>('group_rule_${rule.ruleId}'),
-        inset: true,
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -1157,7 +1357,7 @@ class _BackupScreenState extends State<BackupScreen> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        '$srcName -> $targetNames',
+                        '$srcName  →  $targetNames',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: textTheme.bodyMedium,
@@ -1221,7 +1421,6 @@ class _BackupScreenState extends State<BackupScreen> {
                 NeuButton(
                   label: '立即同步',
                   icon: Icons.sync_rounded,
-                  tone: NeuButtonTone.primary,
                   loading: isSyncing,
                   semanticLabel: '立即执行组规则 ${rule.name} 同步',
                   onPressed:
@@ -1248,6 +1447,9 @@ class _BackupScreenState extends State<BackupScreen> {
     );
   }
 
+  // 全局备份策略与聚合状态卡：
+  // 清晰区分“全局自动备份暂停”（影响所有监听/重连/心跳）与单条规则的启停；
+  // 进度条明确说明为全部任务的聚合同步进度，避免误判为某单一目录进度。
   Widget _buildBackupStatusCard(BuildContext context, SyncProgressEvent? sync) {
     final textTheme = Theme.of(context).textTheme;
     final neu = NeuTheme.of(context);
@@ -1258,12 +1460,14 @@ class _BackupScreenState extends State<BackupScreen> {
 
     final String processedStr;
     if (sync == null) {
-      processedStr = '0 B / 0 B';
+      processedStr =
+          _folders.isEmpty ? '添加文件夹后，仅增量上传变化的数据块。' : '当前空闲，等待下一次变更或定时扫描';
     } else if (sync.totalBytes <= 0) {
-      processedStr = SystemEnvHelper.formatBytes(sync.bytesProcessed);
+      processedStr =
+          '聚合已处理 ${SystemEnvHelper.formatBytes(sync.bytesProcessed)}';
     } else {
       processedStr =
-          '${SystemEnvHelper.formatBytes(sync.bytesProcessed)} / ${SystemEnvHelper.formatBytes(sync.totalBytes)}';
+          '聚合进度 ${SystemEnvHelper.formatBytes(sync.bytesProcessed)} / ${SystemEnvHelper.formatBytes(sync.totalBytes)}';
     }
     final ratio = sync?.progressRatio ?? 0.0;
     final speedLabel = (sync != null && sync.throughputBps > 0)
@@ -1271,64 +1475,90 @@ class _BackupScreenState extends State<BackupScreen> {
         : (isActive ? '测速中…' : null);
 
     return NeuCard(
-      padding: const EdgeInsets.all(20),
+      backgroundColor: Color.lerp(
+        neu.surface,
+        _syncPaused ? neu.warning : neu.accent,
+        neu.isDark ? .12 : .055,
+      ),
+      borderColor: _syncPaused
+          ? neu.warning.withValues(alpha: 0.36)
+          : neu.hairlineBorder,
+      padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: neu.accentSoft,
-                  borderRadius: BorderRadius.all(Radius.circular(12)),
-                ),
-                child: Icon(
-                  Icons.cloud_upload_rounded,
-                  size: 21,
-                  color: neu.accent,
-                ),
-              ),
-              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text('备份状态', style: textTheme.titleMedium),
-                    const SizedBox(height: 2),
-                    Text(_syncTitle(sync), style: textTheme.bodySmall),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          _syncPaused ? '自动备份已全局暂停' : _syncTitle(sync),
+                          style: textTheme.titleMedium,
+                        ),
+                        NeuStatusBadge(
+                          label: _syncPaused
+                              ? '全局暂停'
+                              : (isActive ? '同步中' : '自动监听中'),
+                          tone: _syncPaused
+                              ? NeuStatusTone.warning
+                              : (isActive
+                                  ? NeuStatusTone.accent
+                                  : NeuStatusTone.healthy),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _syncPaused
+                          ? '全局暂停会停止所有目录的文件监听、定时扫描与重连心跳，不会删除规则。'
+                          : (sync != null && sync.totalChunks > 0
+                              ? '聚合去重率 ${(sync.dedupRatio * 100).round()}% · 已跳过 ${sync.chunksDeduplicated} 块'
+                              : '增量去重引擎 · 仅传输变更数据块'),
+                      style: textTheme.bodySmall,
+                    ),
                   ],
                 ),
               ),
-              if (speedLabel != null) ...<Widget>[
+              const SizedBox(width: 10),
+              if (speedLabel != null &&
+                  MediaQuery.sizeOf(context).width >= 500) ...<Widget>[
                 NeuStatusBadge(
                   label: speedLabel,
                   tone: NeuStatusTone.accent,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 8),
               ],
-              IconButton(
-                tooltip: _syncPaused ? '恢复自动备份' : '暂停全部备份',
-                icon: Icon(
-                  _syncPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
-                  color: _syncPaused ? neu.warning : neu.accent,
-                ),
+              NeuButton(
+                size: ControlSize.small,
+                tone:
+                    _syncPaused ? NeuButtonTone.primary : NeuButtonTone.neutral,
+                loading: _togglingGlobalPause,
+                label: _syncPaused ? '恢复自动备份' : '暂停自动备份',
                 onPressed: _togglingGlobalPause ? null : _toggleGlobalPause,
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
-              Text(
-                processedStr,
-                style: textTheme.labelMedium?.copyWith(
-                  color: neu.textPrimary,
-                  fontFeatures: const <FontFeature>[
-                    FontFeature.tabularFigures(),
-                  ],
+              Flexible(
+                child: Text(
+                  processedStr,
+                  style: textTheme.labelMedium?.copyWith(
+                    color: neu.textPrimary,
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
+                  ),
                 ),
               ),
               if (sync != null && sync.filePath.isNotEmpty)
@@ -1341,302 +1571,252 @@ class _BackupScreenState extends State<BackupScreen> {
                 ),
             ],
           ),
-          const SizedBox(height: 10),
-          NeuProgressBar(
-            value: ratio,
-            height: 8,
-            semanticLabel: '备份实时进度',
-          ),
+          if (sync != null && sync.totalBytes > 0) ...<Widget>[
+            const SizedBox(height: 10),
+            NeuProgressBar(
+              active: isActive,
+              value: ratio,
+              height: 5,
+              semanticLabel: '全部备份任务聚合进度',
+            ),
+          ],
         ],
       ),
     );
   }
 
-  Widget _buildFeatureMiniCard(
-    BuildContext context, {
-    required IconData icon,
-    required String title,
-    required String subtitle,
-  }) {
-    final textTheme = Theme.of(context).textTheme;
-    final neu = NeuTheme.of(context);
-    return NeuCard(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: <Widget>[
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: neu.accentSoft,
-              borderRadius: BorderRadius.all(Radius.circular(10)),
-            ),
-            child: Icon(icon, size: 19, color: neu.accent),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(title, style: textTheme.titleSmall),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: textTheme.bodySmall,
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
+  // 本机备份任务列表：
+  // 1. 将旧版静态“实时 · 增量”徽章替换为带下拉箭头的 WorkspaceActionTrigger，就地选择实时/每日/手动；
+  // 2. 宽屏保留独立“扫描”动作，取消更多菜单中的重复入口，并把“删除备份任务”以分隔线归入危险组；
+  // 3. 点击行主体可打开单条规则详情检查器，完整查看/复制路径并理解规则与全局暂停关系。
   Widget _buildTaskListCard(BuildContext context, bool isWide) {
-    final textTheme = Theme.of(context).textTheme;
     final neu = NeuTheme.of(context);
 
-    return NeuCard(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: <Widget>[
-              Text('备份任务 (${_folders.length})', style: textTheme.titleMedium),
-              NeuButton(
-                label: '刷新',
-                icon: Icons.refresh_rounded,
-                loading: _loading && _hasLoadedOnce,
-                onPressed: _loadData,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: WorkspaceSectionHeader(
+                title: '源文件夹',
+                count: _folders.length,
               ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          if (_loading && !_hasLoadedOnce)
-            const NeuSkeletonCard(rows: 2, compact: true)
-          else if (_loadFailed && _folders.isEmpty)
-            NeuEmptyState(
-              icon: Icons.cloud_off_rounded,
-              title: '备份任务加载失败',
-              subtitle: '请检查本地服务状态后重试。',
-              action: NeuButton(
-                label: '重新加载',
-                icon: Icons.refresh_rounded,
-                onPressed: _loadData,
-              ),
-            )
-          else if (_folders.isEmpty)
-            const NeuEmptyState(
-              icon: Icons.folder_copy_outlined,
-              title: '尚未添加备份目录',
-              subtitle: '点击“新建备份任务”选择需要保护的本地文件夹。',
-            )
-          else
-            for (var i = 0; i < _folders.length; i++) ...<Widget>[
-              Builder(
-                key: ValueKey<String>(_folders[i].ruleId),
-                builder: (context) {
-                  final folder = _folders[i];
-                  final isScanning = _scanningRuleIds.contains(folder.ruleId);
-                  final isToggling = _togglingRuleIds.contains(folder.ruleId);
-                  final displayName = SystemEnvHelper.folderDisplayName(
-                    folder.localDir,
-                  );
+            ),
+            NeuButton(
+              size: ControlSize.small,
+              label: '刷新',
+              icon: Icons.refresh_rounded,
+              loading: _loading && _hasLoadedOnce,
+              onPressed: _loadData,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (_loading && !_hasLoadedOnce)
+          const NeuSkeletonCard(rows: 2, compact: true)
+        else if (_loadFailed && _folders.isEmpty)
+          NeuEmptyState(
+            icon: Icons.cloud_off_rounded,
+            title: '备份任务加载失败',
+            subtitle: '请检查本地服务状态后重试。',
+            action: NeuButton(
+              label: '重新加载',
+              icon: Icons.refresh_rounded,
+              onPressed: _loadData,
+            ),
+          )
+        else if (_folders.isEmpty)
+          NeuEmptyState(
+            icon: Icons.folder_copy_outlined,
+            title: '尚未添加备份目录',
+            subtitle: '新建任务后，可在这里直接调整实时/每日/手动计划和启用状态。',
+            action: NeuButton(
+              label: '新建备份任务',
+              icon: Icons.add_rounded,
+              tone: NeuButtonTone.primary,
+              onPressed: _openCreateTaskDialog,
+            ),
+          )
+        else
+          NeuCard(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Column(
+              children: <Widget>[
+                for (var i = 0; i < _folders.length; i++)
+                  Builder(
+                    key: ValueKey<String>(_folders[i].ruleId),
+                    builder: (context) {
+                      final folder = _folders[i];
+                      final isScanning =
+                          _scanningRuleIds.contains(folder.ruleId);
+                      final isToggling =
+                          _togglingRuleIds.contains(folder.ruleId);
+                      final isScheduling =
+                          _schedulingRuleIds.contains(folder.ruleId);
+                      final displayName = SystemEnvHelper.folderDisplayName(
+                        folder.localDir,
+                      );
 
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Row(
-                      children: <Widget>[
-                        NeuIconBadge(
-                          icon: Icons.folder_rounded,
-                          color: neu.folderGold,
-                          backgroundColor: neu.folderGoldSoft,
-                          size: 42,
-                          iconSize: 22,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(
-                                displayName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.titleMedium,
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                isWide
-                                    ? folder.localDir
-                                    : '${folder.scheduleLabel} · ${folder.localDir}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.bodySmall,
-                              ),
-                            ],
+                      return WorkspaceObjectRow(
+                        title: displayName,
+                        subtitle: isWide
+                            ? folder.localDir
+                            : '${folder.scheduleLabel} · ${folder.localDir}',
+                        subtitleTooltip: folder.localDir,
+                        selected: _selectedRuleId == folder.ruleId,
+                        leading: Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: neu.insetSurface,
+                            borderRadius:
+                                const BorderRadius.all(Radius.circular(8)),
+                          ),
+                          child: Center(
+                            child: AppSvgIcon(
+                              AppIconGlyph.folder,
+                              size: 17,
+                              color: folder.enabled
+                                  ? neu.textPrimary
+                                  : neu.slateMuted,
+                            ),
                           ),
                         ),
-                        if (isWide) ...<Widget>[
-                          const SizedBox(width: 8),
-                          NeuStatusBadge(
-                            label: folder.scheduleLabel,
-                            tone: folder.scheduleMode == 'manual'
-                                ? NeuStatusTone.neutral
-                                : NeuStatusTone.accent,
-                            showDot: false,
+                        trailingActions: <Widget>[
+                          if (isWide)
+                            WorkspaceActionTrigger<String>(
+                              value: folder.scheduleMode,
+                              label: folder.scheduleLabel,
+                              loading: isScheduling,
+                              tooltip: '调整 $displayName 的备份计划',
+                              semanticLabel:
+                                  '$displayName 当前计划 ${folder.scheduleLabel}，点击切换',
+                              choices: _scheduleChoices,
+                              onSelected: (mode) =>
+                                  _changeRuleSchedule(folder, mode),
+                            ),
+                          NeuSwitch(
+                            title: '',
+                            semanticLabel: '切换 $displayName 自动备份',
+                            value: folder.enabled,
+                            onChanged: isToggling
+                                ? null
+                                : (val) => _toggleRule(folder, val),
                           ),
-                        ],
-                        const SizedBox(width: 8),
-                        NeuSwitch(
-                          title: '',
-                          semanticLabel: '切换 $displayName 自动备份',
-                          value: folder.enabled,
-                          onChanged: isToggling
-                              ? null
-                              : (val) => _toggleRule(folder, val),
-                        ),
-                        if (isWide) ...<Widget>[
-                          const SizedBox(width: 4),
-                          IconButton(
-                            tooltip: '立即增量扫描',
-                            icon: isScanning
+                          if (isWide)
+                            NeuButton(
+                              size: ControlSize.small,
+                              label: '扫描',
+                              icon: Icons.play_arrow_rounded,
+                              loading: isScanning,
+                              semanticLabel: '立即扫描 $displayName',
+                              onPressed: isScanning
+                                  ? null
+                                  : () => _triggerRuleScan(folder),
+                            ),
+                          PopupMenuButton<String>(
+                            tooltip: '$displayName 更多操作',
+                            icon: isScanning && !isWide
                                 ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
+                                    width: 17,
+                                    height: 17,
                                     child: CircularProgressIndicator(
                                       strokeWidth: 2,
                                     ),
                                   )
-                                : Icon(
-                                    Icons.play_arrow_rounded,
-                                    color: neu.accent,
-                                  ),
-                            onPressed: isScanning
-                                ? null
-                                : () => _triggerRuleScan(folder),
-                          ),
-                        ],
-                        PopupMenuButton<String>(
-                          tooltip: '更多操作',
-                          icon: isScanning && !isWide
-                              ? const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Icon(
-                                  Icons.more_horiz_rounded,
-                                  color: neu.textSecondary,
-                                ),
-                          onSelected: (value) {
-                            if (value == 'scan') {
-                              _triggerRuleScan(folder);
-                            } else if (value == 'sched_realtime') {
-                              _changeRuleSchedule(folder, 'realtime');
-                            } else if (value == 'sched_daily') {
-                              _changeRuleSchedule(folder, 'daily');
-                            } else if (value == 'sched_manual') {
-                              _changeRuleSchedule(folder, 'manual');
-                            } else if (value == 'delete') {
-                              _removeFolder(folder);
-                            }
-                          },
-                          itemBuilder: (context) => <PopupMenuEntry<String>>[
-                            PopupMenuItem<String>(
-                              value: 'scan',
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.sync_rounded,
-                                    size: 18,
-                                    color: neu.accent,
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text('立即增量扫描'),
-                                ],
-                              ),
-                            ),
-                            PopupMenuItem<String>(
-                              value: 'sched_realtime',
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.bolt_rounded,
-                                    size: 18,
-                                    color: neu.accent,
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text('设为：实时 · 增量'),
-                                ],
-                              ),
-                            ),
-                            PopupMenuItem<String>(
-                              value: 'sched_daily',
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.today_rounded,
-                                    size: 18,
-                                    color: neu.accent,
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text('设为：每日 · 增量'),
-                                ],
-                              ),
-                            ),
-                            PopupMenuItem<String>(
-                              value: 'sched_manual',
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.touch_app_outlined,
-                                    size: 18,
+                                : AppSvgIcon(
+                                    AppIconGlyph.more,
+                                    size: 16,
                                     color: neu.textSecondary,
                                   ),
-                                  SizedBox(width: 8),
-                                  Text('设为：手动'),
-                                ],
+                            onSelected: (value) async {
+                              if (value == 'inspect') {
+                                unawaited(_inspectRule(folder));
+                              } else if (value == 'copy_path') {
+                                await Clipboard.setData(
+                                  ClipboardData(text: folder.localDir),
+                                );
+                                if (context.mounted) {
+                                  NeuToast.success(context, '已复制路径');
+                                }
+                              } else if (value == 'scan') {
+                                unawaited(_triggerRuleScan(folder));
+                              } else if (value == 'sched_realtime') {
+                                unawaited(
+                                    _changeRuleSchedule(folder, 'realtime'));
+                              } else if (value == 'sched_daily') {
+                                unawaited(_changeRuleSchedule(folder, 'daily'));
+                              } else if (value == 'sched_manual') {
+                                unawaited(
+                                    _changeRuleSchedule(folder, 'manual'));
+                              } else if (value == 'delete') {
+                                unawaited(_removeFolder(folder));
+                              }
+                            },
+                            itemBuilder: (context) => <PopupMenuEntry<String>>[
+                              const PopupMenuItem<String>(
+                                value: 'inspect',
+                                child: Text('查看规则详情'),
                               ),
-                            ),
-                            PopupMenuItem<String>(
-                              value: 'delete',
-                              child: Row(
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.delete_outline_rounded,
-                                    size: 18,
-                                    color: neu.danger,
-                                  ),
-                                  SizedBox(width: 8),
-                                  Text(
-                                    '删除备份任务',
-                                    style: TextStyle(color: neu.danger),
-                                  ),
-                                ],
+                              const PopupMenuItem<String>(
+                                value: 'copy_path',
+                                child: Text('复制文件夹路径'),
                               ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-              if (i < _folders.length - 1) const Divider(height: 1),
-            ],
-        ],
-      ),
+                              if (!isWide) ...<PopupMenuEntry<String>>[
+                                const PopupMenuDivider(),
+                                const PopupMenuItem<String>(
+                                  value: 'scan',
+                                  child: Text('立即增量扫描'),
+                                ),
+                                const PopupMenuItem<String>(
+                                  value: 'sched_realtime',
+                                  child: Text('计划设为：实时 · 增量'),
+                                ),
+                                const PopupMenuItem<String>(
+                                  value: 'sched_daily',
+                                  child: Text('计划设为：每日 · 增量'),
+                                ),
+                                const PopupMenuItem<String>(
+                                  value: 'sched_manual',
+                                  child: Text('计划设为：手动'),
+                                ),
+                              ],
+                              const PopupMenuDivider(),
+                              PopupMenuItem<String>(
+                                value: 'delete',
+                                child: Row(
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 17,
+                                      color: neu.danger,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '删除备份任务',
+                                      style: TextStyle(color: neu.danger),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        showDivider: i < _folders.length - 1,
+                        onTap: () => _inspectRule(folder),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+      ],
     );
   }
 
-  Widget _buildStorageConfigCard(BuildContext context, bool isWide) {
+  Widget _buildStorageConfigCard(BuildContext context, bool isWide,
+      {bool inDrawer = false}) {
     final textTheme = Theme.of(context).textTheme;
     final neu = NeuTheme.of(context);
 
@@ -1651,216 +1831,145 @@ class _BackupScreenState extends State<BackupScreen> {
             fallbackDrive != null &&
             primaryDrive == fallbackDrive;
 
-        return NeuCard(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              InkWell(
-                onTap: () {
-                  final next = !_storageExpanded;
-                  setState(() => _storageExpanded = next);
-                  if (next) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (_scrollController.hasClients) {
-                        _scrollController.animateTo(
-                          _scrollController.position.maxScrollExtent,
-                          duration: const Duration(milliseconds: 280),
-                          curve: Curves.linearToEaseOut,
-                        );
-                      }
-                    });
-                  }
-                },
-                borderRadius: const BorderRadius.all(Radius.circular(10)),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    children: <Widget>[
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: neu.insetSurface,
-                          borderRadius: BorderRadius.all(Radius.circular(10)),
-                        ),
-                        child: Icon(
-                          Icons.storage_rounded,
-                          size: 18,
-                          color: neu.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text('主 / 备异盘存储目录配置', style: textTheme.titleSmall),
-                            const SizedBox(height: 2),
-                            Text(
-                              _primaryDirController.text.isEmpty
-                                  ? '选择后将在其中自动创建 everyonenasbackup 子目录存放备份数据'
-                                  : _primaryRoot.isEmpty
-                                      ? '主目录：${_primaryDirController.text}'
-                                      : '写入：$_primaryRoot',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                      AnimatedRotation(
-                        turns: _storageExpanded ? 0.5 : 0.0,
-                        duration: NeuMotion.resolveState(context),
-                        curve: NeuMotion.resolveStateCurve(context),
-                        child: Icon(
-                          Icons.keyboard_arrow_down_rounded,
-                          color: neu.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+        final content = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            if (!inDrawer) ...[
+              Row(children: [
+                Icon(Icons.folder_open_rounded, size: 20, color: neu.accent),
+                const SizedBox(width: 10),
+                Text('备份存储位置', style: textTheme.titleMedium),
+              ]),
+              const Divider(height: 28)
+            ],
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
               ),
-              NeuAnimatedExpand(
-                expanded: _storageExpanded,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    const SizedBox(height: 14),
-                    const Divider(height: 1),
-                    const SizedBox(height: 14),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: neu.insetSurface,
-                        borderRadius:
-                            const BorderRadius.all(Radius.circular(10)),
-                        border: Border.all(color: neu.hairlineBorder),
-                      ),
-                      child: Text(
-                        _primaryRoot.isEmpty
-                            ? '保存后会自动在所选目录内创建 everyonenasbackup 子目录，所有备份数据只写入该子目录，不会与您自己的文件混放。'
-                            : '隔离目录（实际写入位置）：\n$_primaryRoot'
-                                '${_fallbackRoot == null ? '' : '\n备用隔离目录：$_fallbackRoot'}',
-                        style: textTheme.bodySmall,
-                      ),
+              decoration: BoxDecoration(
+                color: neu.insetSurface,
+                borderRadius: const BorderRadius.all(Radius.circular(10)),
+                border: Border.all(color: neu.hairlineBorder),
+              ),
+              child: Text(
+                _primaryRoot.isEmpty
+                    ? '备份文件保存在所选位置的 everyonenasbackup 子目录，与已有文件分开。'
+                    : '隔离目录（实际写入位置）：\n$_primaryRoot'
+                        '${_fallbackRoot == null ? '' : '\n备用隔离目录：$_fallbackRoot'}',
+                style: textTheme.bodySmall,
+              ),
+            ),
+            const SizedBox(height: 14),
+            if (isWide)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  Expanded(
+                    child: NeuInsetField(
+                      controller: _primaryDirController,
+                      label: primaryDrive == null
+                          ? '主备份文件夹'
+                          : '主备份文件夹（$primaryDrive）',
+                      hint: Platform.isAndroid
+                          ? '/storage/emulated/0/EveryoneNAS'
+                          : r'D:\EveryoneNAS_Primary',
+                      prefixIcon: Icons.save_outlined,
                     ),
-                    const SizedBox(height: 14),
-                    if (isWide)
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: <Widget>[
-                          Expanded(
-                            child: NeuInsetField(
-                              controller: _primaryDirController,
-                              label: primaryDrive == null
-                                  ? '主备份文件夹'
-                                  : '主备份文件夹（$primaryDrive）',
-                              hint: Platform.isAndroid
-                                  ? '/storage/emulated/0/EveryoneNAS'
-                                  : r'D:\EveryoneNAS_Primary',
-                              prefixIcon: Icons.save_outlined,
-                            ),
-                          ),
-                          const SizedBox(width: NeuSpace.sm),
-                          NeuButton(
-                            label: '浏览',
-                            icon: Icons.folder_open_outlined,
-                            onPressed: () =>
-                                _pickTargetDirectory(isPrimary: true),
-                          ),
-                        ],
-                      )
-                    else ...<Widget>[
-                      NeuInsetField(
-                        controller: _primaryDirController,
-                        label: primaryDrive == null
-                            ? '主备份文件夹'
-                            : '主备份文件夹（$primaryDrive）',
-                        hint: Platform.isAndroid
-                            ? '/storage/emulated/0/EveryoneNAS'
-                            : r'D:\EveryoneNAS_Primary',
-                        prefixIcon: Icons.save_outlined,
-                      ),
-                      const SizedBox(height: NeuSpace.sm),
-                      NeuButton(
-                        label: '浏览主目录',
-                        icon: Icons.folder_open_outlined,
-                        expanded: true,
-                        onPressed: () => _pickTargetDirectory(isPrimary: true),
-                      ),
-                    ],
-                    const SizedBox(height: 12),
-                    if (isWide)
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: <Widget>[
-                          Expanded(
-                            child: NeuInsetField(
-                              controller: _fallbackDirController,
-                              label: fallbackDrive == null
-                                  ? '备用备份文件夹（可选，需不同存储卷）'
-                                  : '备用备份文件夹（$fallbackDrive）',
-                              hint: Platform.isAndroid
-                                  ? '/storage/<SD_UUID>/EveryoneNAS_Backup'
-                                  : r'E:\EveryoneNAS_Backup',
-                              errorText: sameDriveConflict
-                                  ? '备用存储位置不能与主备份位于同一存储卷（当前同为 $primaryDrive）'
-                                  : null,
-                              prefixIcon: Icons.drive_file_move_outlined,
-                            ),
-                          ),
-                          const SizedBox(width: NeuSpace.sm),
-                          NeuButton(
-                            label: '浏览',
-                            icon: Icons.folder_open_outlined,
-                            onPressed: () =>
-                                _pickTargetDirectory(isPrimary: false),
-                          ),
-                        ],
-                      )
-                    else ...<Widget>[
-                      NeuInsetField(
-                        controller: _fallbackDirController,
-                        label: fallbackDrive == null
-                            ? '备用备份文件夹（可选，需不同存储卷）'
-                            : '备用备份文件夹（$fallbackDrive）',
-                        hint: Platform.isAndroid
-                            ? '/storage/<SD_UUID>/EveryoneNAS_Backup'
-                            : r'E:\EveryoneNAS_Backup',
-                        errorText: sameDriveConflict
-                            ? '备用存储位置不能与主备份位于同一存储卷（当前同为 $primaryDrive）'
-                            : null,
-                        prefixIcon: Icons.drive_file_move_outlined,
-                      ),
-                      const SizedBox(height: NeuSpace.sm),
-                      NeuButton(
-                        label: '浏览备用目录',
-                        icon: Icons.folder_open_outlined,
-                        expanded: true,
-                        onPressed: () => _pickTargetDirectory(isPrimary: false),
-                      ),
-                    ],
-                    const SizedBox(height: 14),
-                    NeuButton(
-                      label: '保存备份目录配置',
-                      icon: Icons.check_rounded,
-                      tone: NeuButtonTone.primary,
-                      loading: _savingTargets,
-                      onPressed: _saveBackupTargets,
-                    ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: NeuSpace.sm),
+                  NeuButton(
+                    label: '浏览',
+                    icon: Icons.folder_open_outlined,
+                    onPressed: () => _pickTargetDirectory(isPrimary: true),
+                  ),
+                ],
+              )
+            else ...<Widget>[
+              NeuInsetField(
+                controller: _primaryDirController,
+                label:
+                    primaryDrive == null ? '主备份文件夹' : '主备份文件夹（$primaryDrive）',
+                hint: Platform.isAndroid
+                    ? '/storage/emulated/0/EveryoneNAS'
+                    : r'D:\EveryoneNAS_Primary',
+                prefixIcon: Icons.save_outlined,
+              ),
+              const SizedBox(height: NeuSpace.sm),
+              NeuButton(
+                label: '浏览主目录',
+                icon: Icons.folder_open_outlined,
+                expanded: true,
+                onPressed: () => _pickTargetDirectory(isPrimary: true),
               ),
             ],
-          ),
+            const SizedBox(height: 12),
+            if (isWide)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  Expanded(
+                    child: NeuInsetField(
+                      controller: _fallbackDirController,
+                      label: fallbackDrive == null
+                          ? '备用备份文件夹（可选，需不同存储卷）'
+                          : '备用备份文件夹（$fallbackDrive）',
+                      hint: Platform.isAndroid
+                          ? '/storage/<SD_UUID>/EveryoneNAS_Backup'
+                          : r'E:\EveryoneNAS_Backup',
+                      errorText: sameDriveConflict
+                          ? '备用存储位置不能与主备份位于同一存储卷（当前同为 $primaryDrive）'
+                          : null,
+                      prefixIcon: Icons.drive_file_move_outlined,
+                    ),
+                  ),
+                  const SizedBox(width: NeuSpace.sm),
+                  NeuButton(
+                    label: '浏览',
+                    icon: Icons.folder_open_outlined,
+                    onPressed: () => _pickTargetDirectory(isPrimary: false),
+                  ),
+                ],
+              )
+            else ...<Widget>[
+              NeuInsetField(
+                controller: _fallbackDirController,
+                label: fallbackDrive == null
+                    ? '备用备份文件夹（可选，需不同存储卷）'
+                    : '备用备份文件夹（$fallbackDrive）',
+                hint: Platform.isAndroid
+                    ? '/storage/<SD_UUID>/EveryoneNAS_Backup'
+                    : r'E:\EveryoneNAS_Backup',
+                errorText: sameDriveConflict
+                    ? '备用存储位置不能与主备份位于同一存储卷（当前同为 $primaryDrive）'
+                    : null,
+                prefixIcon: Icons.drive_file_move_outlined,
+              ),
+              const SizedBox(height: NeuSpace.sm),
+              NeuButton(
+                label: '浏览备用目录',
+                icon: Icons.folder_open_outlined,
+                expanded: true,
+                onPressed: () => _pickTargetDirectory(isPrimary: false),
+              ),
+            ],
+            const SizedBox(height: 14),
+            NeuButton(
+              label: '保存目录',
+              icon: Icons.check_rounded,
+              tone: NeuButtonTone.primary,
+              loading: _savingTargets,
+              onPressed:
+                  sameDriveConflict || _primaryDirController.text.trim().isEmpty
+                      ? null
+                      : _saveBackupTargets,
+            ),
+          ],
         );
+        return inDrawer
+            ? content
+            : NeuCard(padding: const EdgeInsets.all(18), child: content);
       },
     );
   }
@@ -2086,7 +2195,10 @@ class _GroupRuleEditorDialogState extends State<_GroupRuleEditorDialog> {
 
     return NeuDialog(
       title: widget.editing == null ? '新建设备组规则' : '编辑设备组规则',
-      subtitle: '配置同步模式、源目录与目标绑定（镜像模式启用前需执行变更预览）',
+      showCloseButton: !_submitting,
+      subtitle: _mode == 'mirror_sync'
+          ? '目标目录将跟随源目录变化，启用前请核对预览。'
+          : '仅备份发生变化的文件，保留可恢复的历史版本。',
       maxWidth: 540,
       actions: <Widget>[
         NeuButton(
@@ -2194,7 +2306,9 @@ class _GroupRuleEditorDialogState extends State<_GroupRuleEditorDialog> {
             ),
           ],
           const SizedBox(height: 14),
-          Text('选择目标成员', style: textTheme.titleSmall),
+          const Divider(height: 18),
+          Text('目标成员  ${_selectedTargets.length} / ${members.length}',
+              style: textTheme.titleSmall),
           const SizedBox(height: 8),
           if (members.isEmpty)
             Text('该设备组暂无活跃成员', style: textTheme.bodySmall)
@@ -2317,9 +2431,9 @@ class _MirrorPreviewDialog extends StatelessWidget {
     final textTheme = Theme.of(context).textTheme;
     final neu = NeuTheme.of(context);
     return NeuDialog(
-      title: '执行前变更预览 · $ruleName',
+      title: '变更预览 · $ruleName',
       subtitle: isMirrorMode
-          ? '镜像同步会在覆盖或移除目标文件前先归档旧版本，请核对以下变更数量与冲突列表。'
+          ? '镜像会覆盖或移除目标文件。旧版本会先归档，请逐项核对。'
           : '核对差异备份本次扫描的新增、更新与变更统计。',
       maxWidth: 520,
       actions: <Widget>[
@@ -2350,6 +2464,17 @@ class _MirrorPreviewDialog extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                Wrap(spacing: 12, runSpacing: 8, children: [
+                  Text('${previews.length} 台目标设备', style: textTheme.titleSmall),
+                  Text(
+                      '覆盖 ${previews.fold<int>(0, (n, p) => n + p.overwriteCount)} 项',
+                      style: textTheme.bodyMedium),
+                  Text(
+                      '移除 ${previews.fold<int>(0, (n, p) => n + p.removeCount)} 项',
+                      style:
+                          textTheme.bodyMedium?.copyWith(color: neu.warning)),
+                ]),
+                const Divider(height: 24),
                 for (final report in previews) ...<Widget>[
                   NeuCard(
                     inset: true,
@@ -2470,6 +2595,7 @@ class _CreateBackupTaskDialogState extends State<_CreateBackupTaskDialog> {
   }
 
   Future<void> _submit() async {
+    if (_submitting) return;
     final dirPath = _dirController.text.trim();
     if (dirPath.isEmpty) {
       NeuToast.warning(context, '请先选择或输入文件夹路径');
@@ -2519,7 +2645,7 @@ class _CreateBackupTaskDialogState extends State<_CreateBackupTaskDialog> {
 
     final field = NeuInsetField(
       controller: _dirController,
-      label: '本地源文件夹路径',
+      label: '源文件夹',
       hint: dirHint,
       prefixIcon: Icons.folder_outlined,
       onSubmitted: (_) => _submit(),
@@ -2527,12 +2653,14 @@ class _CreateBackupTaskDialogState extends State<_CreateBackupTaskDialog> {
     final browseBtn = NeuButton(
       label: '浏览',
       icon: Icons.folder_open_rounded,
-      onPressed: _browse,
+      onPressed: _submitting ? null : _browse,
     );
 
     return NeuDialog(
       title: '新建备份任务',
-      maxWidth: 460,
+      showCloseButton: !_submitting,
+      subtitle: '选择一个本地文件夹。添加后将自动启用增量备份。',
+      maxWidth: 500,
       actions: <Widget>[
         NeuButton(
           label: '取消',
@@ -2540,7 +2668,7 @@ class _CreateBackupTaskDialogState extends State<_CreateBackupTaskDialog> {
               _submitting ? null : () => Navigator.of(context).pop(false),
         ),
         NeuButton(
-          label: '添加并启用自动增量备份',
+          label: '添加并启用',
           icon: Icons.check_rounded,
           tone: NeuButtonTone.primary,
           loading: _submitting,
@@ -2564,67 +2692,6 @@ class _CreateBackupTaskDialogState extends State<_CreateBackupTaskDialog> {
                 browseBtn,
               ],
             ),
-    );
-  }
-}
-
-class _TactileCircleFab extends StatefulWidget {
-  const _TactileCircleFab({
-    required this.onPressed,
-    required this.semanticLabel,
-  });
-
-  final VoidCallback onPressed;
-  final String semanticLabel;
-
-  @override
-  State<_TactileCircleFab> createState() => _TactileCircleFabState();
-}
-
-class _TactileCircleFabState extends State<_TactileCircleFab> {
-  bool _pressed = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final reduced = NeuMotion.isReduced(context);
-    final neu = NeuTheme.of(context);
-    final scale = (_pressed && !reduced) ? 0.92 : 1.0;
-    return RepaintBoundary(
-      child: Semantics(
-        button: true,
-        label: widget.semanticLabel,
-        child: GestureDetector(
-          onTapDown: (_) => setState(() => _pressed = true),
-          onTapUp: (_) => setState(() => _pressed = false),
-          onTapCancel: () => setState(() => _pressed = false),
-          onTap: widget.onPressed,
-          child: TweenAnimationBuilder<double>(
-            tween: Tween<double>(end: scale),
-            duration: NeuMotion.resolvePress(context),
-            curve: NeuMotion.resolvePressCurve(context),
-            builder: (context, s, child) {
-              return Transform.scale(scale: s, child: child);
-            },
-            child: AnimatedContainer(
-              duration: NeuMotion.resolvePress(context),
-              curve: NeuMotion.resolvePressCurve(context),
-              width: 54,
-              height: 54,
-              decoration: BoxDecoration(
-                gradient: neu.primaryGradient,
-                shape: BoxShape.circle,
-                boxShadow:
-                    _pressed ? neu.pressedShadows : neu.primaryButtonShadows,
-              ),
-              child: Icon(
-                Icons.add_rounded,
-                color: neu.onAccent,
-                size: 28,
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 }

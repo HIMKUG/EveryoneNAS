@@ -213,6 +213,7 @@ pub fn scan_source_generation(
 
             let ft = meta.file_type();
             if ft.is_symlink() || is_reparse_point(&meta) {
+                complete = false;
                 blocked_reasons.push(format!(
                     "unsupported symlink or reparse point skipped: `{raw_rel}`"
                 ));
@@ -220,6 +221,7 @@ pub fn scan_source_generation(
             }
 
             if !ft.is_file() && !ft.is_dir() {
+                complete = false;
                 blocked_reasons.push(format!("unsupported special file skipped: `{raw_rel}`"));
                 continue;
             }
@@ -324,6 +326,7 @@ pub fn scan_source_generation(
 
     let all_paths: Vec<String> = entries.iter().map(|e| e.path_key.clone()).collect();
     let collisions = detect_path_collisions(&all_paths);
+    complete &= collisions.is_empty();
 
     Ok(SourceGeneration {
         root_dir: root_dir.to_path_buf(),
@@ -488,14 +491,9 @@ pub fn reconcile_directory(
                 }
                 Err(err) => return Err(err),
             };
-            if is_file_still_writing(&meta) {
-                if stored_map.remove(&snapshot.rel_path).is_some() {
-                    diff.unchanged_count += 1;
-                }
-                debug!(path = %path.display(), "deferring recently modified file still being written");
-                continue;
-            }
-
+            // The watcher already debounces changes. Skipping recent mtimes
+            // here would lose a file's only event; the packer checks it again
+            // after reading and rejects a file that actually changed.
             match stored_map.remove(&snapshot.rel_path) {
                 None => diff.added.push(snapshot),
                 Some(prev) => {
@@ -678,15 +676,4 @@ fn is_ignored_file(path: &Path) -> bool {
         Path::new(&lower).extension().and_then(|e| e.to_str()),
         Some("tmp" | "part" | "crdownload" | "downloading" | "swp" | "swo")
     )
-}
-
-/// 写入防抖：若文件在最近 1.5 秒内刚被修改，暂缓本次扫描读取，等待外部写入稳定。
-fn is_file_still_writing(meta: &Metadata) -> bool {
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    let Ok(elapsed) = std::time::SystemTime::now().duration_since(modified) else {
-        return false;
-    };
-    elapsed.as_millis() < 1500
 }

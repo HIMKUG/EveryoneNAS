@@ -148,7 +148,7 @@ fn validate_rule_topology(
 
     let mut rules: Vec<GroupSyncRuleRecord> = existing_rules
         .into_iter()
-        .filter(|r| candidate_rule.map_or(true, |cand| cand.rule_id != r.rule_id))
+        .filter(|r| candidate_rule.is_none_or(|cand| cand.rule_id != r.rule_id))
         .collect();
     if let Some(cand) = candidate_rule {
         rules.push(cand.clone());

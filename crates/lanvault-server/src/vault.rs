@@ -1078,7 +1078,7 @@ mod tests {
     fn create_vault_rejects_nested_self_overlapping_extra_volumes() {
         let temp_dir = std::env::temp_dir().join(format!("lanvault-vault-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
-        let db = Arc::new(Database::open(&temp_dir.join("index.db")).unwrap());
+        let db = Arc::new(Database::open(temp_dir.join("index.db")).unwrap());
         let store = VaultStore::new(db);
 
         let primary = temp_dir.join("primary");

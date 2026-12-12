@@ -69,6 +69,7 @@ object ShizukuBridge {
                                 start.quotaGb,
                                 start.port,
                                 start.webPassword,
+                                KeepAliveService.nativeDualStackEnabled(),
                             ),
                         )
                     } finally {
@@ -92,7 +93,7 @@ object ShizukuBridge {
             .daemon(true)
             .processNameSuffix("shizuku_daemon")
             .debuggable(false)
-            .version(2)
+            .version(3)
     }
 
     fun bindAndStart(
@@ -122,6 +123,7 @@ object ShizukuBridge {
                 start.quotaGb,
                 start.port,
                 start.webPassword,
+                KeepAliveService.nativeDualStackEnabled(),
             )
         }
         completePending(false)
@@ -178,7 +180,7 @@ object ShizukuBridge {
         val service = remoteService?.takeIf { it.asBinder().pingBinder() }
             ?: context?.let { ensureBoundAndWait(it) }
             ?: return false
-        return service.gracefulRestart()
+        return service.gracefulRestart(KeepAliveService.nativeDualStackEnabled())
     }
 
     fun stopServer(context: Context? = null): Boolean {

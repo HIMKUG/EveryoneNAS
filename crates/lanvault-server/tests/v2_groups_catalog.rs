@@ -1398,6 +1398,44 @@ async fn mirror_archive_nday_gc_protects_diff_backup_and_source_deleted_chunks()
         Arc::clone(&srv.state.db),
         Arc::clone(&srv.state.vault_store),
     );
+    let mirror_hash = blake3_hash(chunk_mirror_bytes);
+    let diff_old_hash = blake3_hash(chunk_diff_old_bytes);
+    let diff_cur_hash = blake3_hash(chunk_diff_cur_bytes);
+
+    // Running GC on a second vault cannot release this vault's expired references.
+    let (other, _) = srv
+        .state
+        .vault_store
+        .create_vault(
+            "Other".to_string(),
+            srv.root.join("vault-other").to_string_lossy().into_owned(),
+            None,
+            PoolMode::Single,
+            64 * 1024 * 1024,
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+    gc.run_gc(&other.vault_id, now + 8 * 86_400, GfsPolicy::default())
+        .unwrap();
+    assert_eq!(
+        srv.state
+            .db
+            .get_chunk(&srv.default_vault_id, &mirror_hash)
+            .unwrap()
+            .unwrap()
+            .ref_count,
+        1
+    );
+
+    // Even when cached ref_counts drift, the reference tables protect the
+    // underlying files before GC attempts to remove them from disk.
+    for hash in [&diff_old_hash, &diff_cur_hash] {
+        srv.state
+            .db
+            .decrement_chunk_ref(&srv.default_vault_id, hash)
+            .unwrap();
+    }
     let report = gc
         .run_gc(
             &srv.default_vault_id,
@@ -1406,10 +1444,6 @@ async fn mirror_archive_nday_gc_protects_diff_backup_and_source_deleted_chunks()
         )
         .unwrap();
     assert_eq!(report.deleted_chunks, 1);
-
-    let mirror_hash = blake3_hash(chunk_mirror_bytes);
-    let diff_old_hash = blake3_hash(chunk_diff_old_bytes);
-    let diff_cur_hash = blake3_hash(chunk_diff_cur_bytes);
 
     assert!(
         !srv.state
@@ -1432,6 +1466,81 @@ async fn mirror_archive_nday_gc_protects_diff_backup_and_source_deleted_chunks()
             .unwrap(),
         "source_deleted=1 current entry chunk must never be reclaimed"
     );
+}
+
+#[tokio::test]
+async fn direct_clipboard_delivery_persists_only_verified_messages_and_files_once() {
+    use lanvault_core::{decrypt_aead, encrypt_aead, CLIPBOARD_AAD};
+
+    let srv = start_test_server("direct-clipboard").await;
+    register_trusted_peer(&srv.state.db, "sender", "Sender");
+    register_trusted_peer(&srv.state.db, "other", "Other");
+    let cookie = srv.state.auth.issue_peer_session("sender".to_string());
+    let request = |id: &str, kind: &str, body: &[u8]| {
+        let wire = encrypt_aead(&srv.state.clipboard_key, body, CLIPBOARD_AAD).unwrap();
+        json!({
+            "client_msg_id": id,
+            "target_device_id": srv.state.device_id,
+            "kind": kind,
+            "filename": "notes.txt",
+            "content": json!({"wire_hex": hex::encode(wire)}).to_string()
+        })
+    };
+
+    let mut damaged = request("direct-text", "text", b"broken");
+    damaged["content"] = json!(r#"{"wire_hex":"00"}"#);
+    let (status, _) = http_json(srv.addr, "POST", "/api/clipboard", &cookie, Some(damaged)).await;
+    assert_eq!(status, 400);
+    assert!(srv.state.db.list_transfer_records(10).unwrap().is_empty());
+
+    let text = "消息测试".as_bytes();
+    let file = b"\x00\xffreceived";
+    let received = srv.root.join("vault-primary").join("received");
+    std::fs::create_dir_all(&received).unwrap();
+    std::fs::write(received.join("notes.txt"), b"existing").unwrap();
+    for payload in [
+        request("direct-text", "text", text),
+        request("direct-file", "file", file),
+    ] {
+        let (status, ack) = http_json(
+            srv.addr,
+            "POST",
+            "/api/clipboard",
+            &cookie,
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(status, 200, "{ack}");
+        assert_eq!(ack["targets"][0]["status"], "delivered");
+        assert_eq!(ack["delivered_to"], 1);
+        let (status, retry) =
+            http_json(srv.addr, "POST", "/api/clipboard", &cookie, Some(payload)).await;
+        assert_eq!(status, 200);
+        assert_eq!(retry, ack);
+    }
+    assert_eq!(
+        std::fs::read(received.join("notes.txt")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(std::fs::read(received.join("notes (1).txt")).unwrap(), file);
+    assert_eq!(std::fs::read_dir(&received).unwrap().count(), 2);
+    let rows = srv.state.db.list_received_transfers(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.peer_name == "sender"));
+    assert_eq!(rows[0].kind, "file");
+    assert!(rows[0].subtitle.ends_with("notes (1).txt"));
+    assert_eq!(rows[1].kind, "clipboard");
+    let wire = hex::decode(rows[1].content.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        decrypt_aead(&srv.state.clipboard_key, &wire, CLIPBOARD_AAD).unwrap(),
+        text
+    );
+
+    let other = srv.state.auth.issue_peer_session("other".to_string());
+    let (status, history) =
+        http_json(srv.addr, "GET", "/api/clipboard/history", &other, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(history["transfers"], json!([]));
 }
 
 #[tokio::test]
@@ -1543,4 +1652,27 @@ async fn clipboard_message_dedup_receipts_and_history() {
     assert_eq!(transfers.len(), 1);
     assert_eq!(transfers[0]["kind"].as_str(), Some("text"));
     assert!(hist["outbox"].as_array().is_some());
+
+    // A zero-delivery transient response must not be replayed indefinitely.
+    let retry_payload = json!({
+        "client_msg_id": "offline-retry",
+        "target_device_id": "peer-offline",
+        "kind": "text",
+        "content": "deliver after reconnect"
+    });
+    for expected in ["offline", "delivered"] {
+        if expected == "delivered" {
+            srv.state.touch_peer_lease("peer-offline");
+        }
+        let (status, reply) = http_json(
+            srv.addr,
+            "POST",
+            "/api/clipboard",
+            &srv.admin_cookie,
+            Some(retry_payload.clone()),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(reply["targets"][0]["status"], expected);
+    }
 }
