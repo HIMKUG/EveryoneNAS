@@ -44,9 +44,13 @@ use lanvault_server::web::{
 };
 use lanvault_server::{ServerConfig, ServerExitReason};
 
+use crate::endpoint::{origin_host, peer_origin, restore_origin};
 use crate::frb_generated::StreamSink;
 
 pub use crate::api_v2::*;
+
+#[path = "routes.rs"]
+pub(crate) mod routes;
 
 /// 默认服务端监听端口（对齐 `ARCHITECTURE_CONTRACTS.md` §3.1）。
 const DEFAULT_SERVER_PORT: u16 = 7842;
@@ -57,6 +61,7 @@ const SETTING_POWER_POLICY_JSON: &str = "power_network_policy";
 const SETTING_ACTIVE_PEER_JSON: &str = "active_peer_session_json";
 const SETTING_PEER_SESSIONS_JSON: &str = "peer_sessions_json";
 const SETTING_AUTO_RECONNECT: &str = "auto_reconnect_enabled";
+const SETTING_DUAL_STACK: &str = "server_dual_stack";
 const SETTING_DEFAULTS_INITIALIZED: &str = "default_sync_rules_initialized";
 const SETTING_DEBUG_MODE: &str = "debug_mode";
 const SETTING_BACKUP_STORAGE_JSON: &str = "backup_storage_config_json";
@@ -64,6 +69,8 @@ const SETTING_LAST_SERVER_CONFIG_JSON: &str = "last_server_config_json";
 const SETTING_SYNC_PAUSED: &str = "sync_paused";
 const SETTING_BIT_ROT_AUTO_SCRUB: &str = "bit_rot_auto_scrub";
 const SETTING_RULE_SCHEDULE_PREFIX: &str = "rule_schedule:";
+const SETTING_DAILY_SUCCESS_PREFIX: &str = "rule_daily_success:";
+const DAILY_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const SETTING_AUTOSTART_SERVER: &str = "autostart_server";
 /// 本地服务管理密码的加密副本，仅用于"启动时自动拉起服务 + 自动登录管理员会话"。
 const SETTING_SERVER_PASSWORD_ENC: &str = "server_web_password_protected";
@@ -154,7 +161,6 @@ struct LifecycleState {
     watchers: Vec<DirectoryWatcher>,
     watcher_dispatch_task: Option<JoinHandle<()>>,
     reconnect_task: Option<JoinHandle<()>>,
-    addr_sync_task: Option<JoinHandle<()>>,
     reconnect_event_task: Option<JoinHandle<()>>,
     heartbeat_task: Option<JoinHandle<()>>,
 }
@@ -237,8 +243,8 @@ pub(crate) struct FfiRuntimeState {
     pub(crate) peer_sessions: Arc<RwLock<HashMap<String, ActivePeerSession>>>,
     pub(crate) outbox_notify: Arc<tokio::sync::Notify>,
     pub(crate) environment: Arc<RwLock<DeviceEnvironment>>,
-    pub(crate) sync_inflight: Arc<AsyncMutex<HashSet<String>>>,
-    sync_engine_cache: AsyncMutex<Option<(SocketAddr, PeerFingerprint, Arc<SyncEngine>)>>,
+    sync_inflight: Mutex<HashSet<String>>,
+    sync_engine_cache: AsyncMutex<Option<(String, PeerFingerprint, Arc<SyncEngine>)>>,
     fast_backup_mode: AtomicBool,
 }
 
@@ -247,6 +253,13 @@ static INIT_LOCK: Mutex<()> = Mutex::new(());
 static DAEMON_MODE: AtomicBool = AtomicBool::new(false);
 
 impl FfiRuntimeState {
+    pub(crate) async fn desktop_host(&self) -> Option<Arc<lanvault_server::web::AppState>> {
+        self.lifecycle.lock().await.server_handle.as_ref()
+            .filter(|handle| !handle.task.is_finished())
+            .and_then(|handle| handle.app_state.clone())
+            .filter(|app| app.accepting_tasks.load(Ordering::Acquire))
+    }
+
     pub(crate) async fn role_mode(&self) -> RoleMode {
         self.lifecycle.lock().await.role_mode
     }
@@ -460,7 +473,7 @@ fn load_persisted_peer(
     Ok(Some(ActivePeerSession {
         device_id: persisted.device_id,
         addr,
-        endpoint_base_url: format!("https://{addr}"),
+        endpoint_base_url: restore_origin(&persisted.endpoint_base_url, addr),
         fingerprint,
         http: peer_http_client(fingerprint)?,
         session_cookie: persisted.session_cookie,
@@ -480,6 +493,11 @@ fn save_persisted_peer(
     peer: &ActivePeerSession,
     protection_key: &SymmetricKey,
 ) -> Result<()> {
+    db.set_setting(SETTING_ACTIVE_PEER_JSON, &encode_peer(peer, protection_key)?)?;
+    Ok(())
+}
+
+fn encode_peer(peer: &ActivePeerSession, protection_key: &SymmetricKey) -> Result<String> {
     const AAD: &[u8] = b"lanvault.local.active-peer.v1";
     let persisted = PersistedPeerSession {
         device_id: peer.device_id.clone(),
@@ -490,11 +508,7 @@ fn save_persisted_peer(
         default_vault_id: peer.default_vault_id.clone(),
     };
     let json = serde_json::to_vec(&persisted)?;
-    db.set_setting(
-        SETTING_ACTIVE_PEER_JSON,
-        &encrypt_setting(&json, protection_key, AAD)?,
-    )?;
-    Ok(())
+    encrypt_setting(&json, protection_key, AAD)
 }
 
 fn load_persisted_peer_sessions(
@@ -534,7 +548,7 @@ fn load_persisted_peer_sessions(
             ActivePeerSession {
                 device_id: persisted.device_id,
                 addr,
-                endpoint_base_url: format!("https://{addr}"),
+                endpoint_base_url: restore_origin(&persisted.endpoint_base_url, addr),
                 fingerprint,
                 http: peer_http_client(fingerprint)?,
                 session_cookie: persisted.session_cookie,
@@ -551,6 +565,14 @@ fn save_persisted_peer_sessions(
     sessions: &HashMap<String, ActivePeerSession>,
     protection_key: &SymmetricKey,
 ) -> Result<()> {
+    db.set_setting(SETTING_PEER_SESSIONS_JSON, &encode_sessions(sessions, protection_key)?)?;
+    Ok(())
+}
+
+fn encode_sessions(
+    sessions: &HashMap<String, ActivePeerSession>,
+    protection_key: &SymmetricKey,
+) -> Result<String> {
     const AAD: &[u8] = b"lanvault.local.peer-sessions.v1";
     let list: Vec<PersistedPeerSession> = sessions
         .values()
@@ -564,11 +586,7 @@ fn save_persisted_peer_sessions(
         })
         .collect();
     let json = serde_json::to_vec(&list)?;
-    db.set_setting(
-        SETTING_PEER_SESSIONS_JSON,
-        &encrypt_setting(&json, protection_key, AAD)?,
-    )?;
-    Ok(())
+    encrypt_setting(&json, protection_key, AAD)
 }
 
 async fn upsert_peer_session(
@@ -603,34 +621,90 @@ async fn remove_peer_session(state: &Arc<FfiRuntimeState>, device_id: &str) -> R
 }
 
 fn spawn_outbox_dispatcher_task(state: &Arc<FfiRuntimeState>) -> JoinHandle<()> {
-    let state_for_task = Arc::clone(state);
+    let app = Arc::clone(state);
     state.runtime.spawn(async move {
-        loop {
-            let sessions = state_for_task.peer_sessions.read().await.clone();
-            let dispatch_res = lanvault_client::outbox::dispatch_pending_outbox(
-                &state_for_task.client_db,
-                move |device_id: &str| {
-                    sessions.get(device_id).map(|s| {
-                        (
-                            s.endpoint_base_url.clone(),
-                            s.session_cookie.clone().unwrap_or_default(),
-                            s.channel_key.clone(),
-                            s.fingerprint,
-                        )
-                    })
-                },
-                4,
-            )
-            .await;
-            if let Err(err) = dispatch_res {
-                warn!("background outbox dispatch cycle failed: {err}");
-            }
-            tokio::select! {
-                _ = state_for_task.outbox_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            }
-        }
+        let refresh = AsyncMutex::new(());
+        tokio::join!(
+            run_outbox_channel(&app, &refresh, "clipboard", 4),
+            run_outbox_channel(&app, &refresh, "transfer", 2),
+        );
     })
+}
+
+async fn run_outbox_channel(
+    state: &Arc<FfiRuntimeState>,
+    refresh: &AsyncMutex<()>,
+    channel: &str,
+    parallelism: usize,
+) {
+    use lanvault_client::outbox::{dispatch_outbox_channel, OutboxDispatchConfig};
+    let config = OutboxDispatchConfig {
+        batch_limit: parallelism,
+        ..Default::default()
+    };
+    loop {
+        // Register before the query so a new message cannot slip between the query and wait.
+        let wake = state.outbox_notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let report = dispatch_outbox_channel(
+            &state.client_db,
+            Some(channel),
+            |id, expired| async move {
+                // Only serialize refreshes, never regular sends. Re-read the saved
+                // cookie after locking so concurrent 401s use the same new session.
+                let _guard = if expired.is_some() {
+                    Some(refresh.lock().await)
+                } else {
+                    None
+                };
+                let Some(mut current) = state.peer_sessions.read().await.get(&id).cloned() else {
+                    return Ok(None);
+                };
+                if expired.as_deref() == Some(current.session_cookie.as_deref().unwrap_or_default())
+                {
+                    current = match renew_peer_session(state, &current).await {
+                        Ok(session) => session,
+                        Err(err) => {
+                            let status = err
+                                .downcast_ref::<reqwest::Error>()
+                                .and_then(|e| e.status())
+                                .map(|s| s.as_u16());
+                            if matches!(status, Some(401 | 403 | 404)) {
+                                return Ok(None);
+                            }
+                            return Err(err.to_string());
+                        }
+                    };
+                }
+                Ok(Some((
+                    current.endpoint_base_url,
+                    current.session_cookie.unwrap_or_default(),
+                    current.channel_key,
+                    current.fingerprint,
+                )))
+            },
+            parallelism,
+            &config,
+        )
+        .await;
+        match report {
+            Ok(batch) if batch.attempted == config.batch_limit => continue,
+            Err(err) => warn!(channel, "background outbox dispatch cycle failed: {err}"),
+            _ => {}
+        }
+        tokio::select! {
+            _ = &mut wake => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+fn wake_outbox_for_peer(state: &FfiRuntimeState, device_id: &str) {
+    if let Err(err) = state.client_db.wake_peer_outbox(device_id) {
+        warn!("failed to wake pending transfers: {err}");
+    }
+    state.outbox_notify.notify_waiters();
 }
 
 #[derive(Deserialize)]
@@ -661,11 +735,15 @@ pub(crate) async fn fetch_remote_default_vault_id(
     body.vaults.into_iter().next().map(|v| v.vault_id)
 }
 
-fn stop_client_background_tasks(life: &mut LifecycleState) {
+fn stop_backup_watchers(life: &mut LifecycleState) {
     life.watchers.clear();
     if let Some(t) = life.watcher_dispatch_task.take() {
         t.abort();
     }
+}
+
+fn stop_client_background_tasks(life: &mut LifecycleState) {
+    stop_backup_watchers(life);
     if let Some(t) = life.reconnect_task.take() {
         t.abort();
     }
@@ -680,8 +758,8 @@ fn stop_client_background_tasks(life: &mut LifecycleState) {
 /// 已配对设备的显式双向握手循环。
 ///
 /// 每 15s 向对端 `POST /api/peers/heartbeat`（携带 `lv_session` Cookie）。对端据此续期
-/// 在线租约并回传它看到的在线设备集合；本端同时刷新 `active_peer` 的 IP/端口（DHCP、
-/// 路由器重启后 IP 变化可自愈）。这是"手机端显示电脑在线"的唯一凭据——
+/// 在线租约并回传它看到的在线设备集合。地址迁移由断线后的本地发现和设备签名续期处理。
+/// 这是"手机端显示电脑在线"的唯一凭据——
 /// 没有握手成功，就没有在线。
 fn spawn_peer_heartbeat_task(
     state: &Arc<FfiRuntimeState>,
@@ -844,8 +922,8 @@ struct SessionRenewChallengeResp {
     server_device_id: String,
 }
 
-/// 用本机设备私钥向对端换发新的 `lv_session`，并把新 Cookie 写回活跃会话。
-async fn renew_peer_session(
+/// Verify the device and complete signed renewal before changing any persisted state.
+async fn request_peer_session(
     state: &Arc<FfiRuntimeState>,
     current: &ActivePeerSession,
 ) -> Result<ActivePeerSession> {
@@ -908,6 +986,7 @@ async fn renew_peer_session(
             resp.status().as_u16()
         );
     }
+    let addr = resp.remote_addr().context("missing peer socket address")?;
     let body: SessionRenewAck = resp
         .json()
         .await
@@ -918,25 +997,86 @@ async fn renew_peer_session(
         .ok_or_else(|| anyhow!("session renewal response missing session cookie"))?;
 
     let mut renewed = current.clone();
-    renewed.session_cookie = Some(cookie.clone());
-    {
-        let mut guard = state.active_peer.write().await;
-        if let Some(session) = guard.as_mut() {
-            if session.device_id == current.device_id {
-                session.session_cookie = Some(cookie);
-                renewed = session.clone();
-                save_persisted_peer(
-                    &state.client_db,
-                    &renewed,
-                    &state
-                        .client_identity
-                        .derive_local_storage_key("client-state"),
-                )?;
-            }
-        }
-    }
-    upsert_peer_session(state, renewed.clone()).await?;
+    renewed.addr = addr;
+    renewed.session_cookie = Some(cookie);
     Ok(renewed)
+}
+
+async fn commit_verified_session(
+    state: &Arc<FfiRuntimeState>,
+    previous: &ActivePeerSession,
+    renewed: ActivePeerSession,
+    activate_if_idle: bool,
+) -> Result<bool> {
+    let mut active = state.active_peer.write().await;
+    let mut sessions = state.peer_sessions.write().await;
+    let id = &renewed.device_id;
+    let trusted = state.client_db.get_trusted_peer(id)?.context("device is no longer trusted")?;
+    if trusted_peer_fingerprint(&trusted)? != renewed.fingerprint
+        || !sessions.get(id).is_some_and(|s| {
+            s.endpoint_base_url == previous.endpoint_base_url
+                && s.fingerprint == previous.fingerprint
+                && s.channel_key.as_bytes() == previous.channel_key.as_bytes()
+        })
+    {
+        bail!("peer changed during endpoint verification");
+    }
+    let is_active = active.as_ref().map_or(activate_if_idle, |s| s.device_id == *id);
+    let protection = state.client_identity.derive_local_storage_key("client-state");
+    let mut next = sessions.clone();
+    next.insert(id.clone(), renewed.clone());
+    let mut settings = vec![(SETTING_PEER_SESSIONS_JSON, encode_sessions(&next, &protection)?)];
+    if is_active {
+        settings.push((SETTING_ACTIVE_PEER_JSON, encode_peer(&renewed, &protection)?));
+    }
+    if !state.client_db.save_verified_peer_endpoint(
+        id, &trusted.ed25519_pubkey, renewed.addr, &settings,
+    )? {
+        bail!("peer trust changed during endpoint verification");
+    }
+    *sessions = next;
+    if is_active {
+        *active = Some(renewed);
+    }
+    Ok(is_active)
+}
+
+pub(crate) async fn renew_peer_session(
+    state: &Arc<FfiRuntimeState>,
+    current: &ActivePeerSession,
+) -> Result<ActivePeerSession> {
+    let renewed = request_peer_session(state, current).await?;
+    commit_verified_session(state, current, renewed.clone(), false).await?;
+    Ok(renewed)
+}
+
+/// Rebind a previously paired outbound device. The caller cannot override the
+/// original fingerprint or change the default backup destination to another peer.
+pub async fn update_peer_endpoint(device_id: String, ip: String, port: u16) -> Result<String> {
+    let origin = peer_origin(&ip, port)?;
+    let state = runtime_state()?;
+    let previous = state.peer_sessions.read().await.get(&device_id).cloned()
+        .context("no outgoing session for this device; pair from this device first")?;
+    let trusted = state.client_db.get_trusted_peer(&device_id)?.context("device is not trusted")?;
+    let fingerprint = trusted_peer_fingerprint(&trusted)?;
+    if fingerprint != previous.fingerprint {
+        bail!("saved identity does not match the session");
+    }
+    let mut candidate = previous.clone();
+    candidate.endpoint_base_url = origin;
+    candidate.http = peer_http_client(fingerprint)?;
+    let renewed = request_peer_session(&state, &candidate).await?;
+    let mut life = state.lifecycle.lock().await;
+    if commit_verified_session(&state, &previous, renewed.clone(), true).await? {
+        start_client_background_tasks(&state, &mut life, Some(renewed.clone()));
+    }
+    routes::remember(&state.client_db, &previous, None)?;
+    routes::remember(&state.client_db, &renewed, None)?;
+    if let Ok(mut seen) = state.peer_last_heartbeat.lock() {
+        seen.insert(device_id.clone(), Instant::now());
+    }
+    wake_outbox_for_peer(&state, &device_id);
+    Ok(device_id)
 }
 
 #[derive(Deserialize)]
@@ -973,6 +1113,54 @@ fn start_client_background_tasks(
     if life.role_mode == RoleMode::ServerOnly {
         return;
     }
+    let _runtime_guard = state.runtime.enter();
+    refresh_backup_watchers(state, life);
+    if let Some(peer) = active_peer {
+        start_peer_background_tasks(state, life, peer);
+    }
+}
+
+fn rule_schedule(db: &Database, rule_id: &str) -> Result<String> {
+    Ok(db
+        .get_setting(&format!("{SETTING_RULE_SCHEDULE_PREFIX}{rule_id}"))?
+        .unwrap_or_else(|| "realtime".to_string()))
+}
+
+fn daily_due(db: &Database, rule_id: &str, now: u64) -> Result<bool> {
+    let last = db
+        .get_setting(&format!("{SETTING_DAILY_SUCCESS_PREFIX}{rule_id}"))?
+        .and_then(|value| value.parse::<u64>().ok());
+    Ok(last.is_none_or(|then| now < then || now - then >= DAILY_INTERVAL_SECS))
+}
+
+fn scheduled_now(db: &Database, id: &str, mode: &str, now: u64) -> Result<bool> {
+    if !matches!(mode, "daily" | "realtime")
+        || rule_schedule(db, id)? != mode
+        || db.get_setting(SETTING_SYNC_PAUSED)?.as_deref() == Some("1")
+    {
+        return Ok(false);
+    }
+    Ok(mode == "realtime" || daily_due(db, id, now)?)
+}
+
+async fn scan_due_rules(db: &Database, mode: &str) -> Result<()> {
+    for rule in db.list_sync_rules()?.into_iter().filter(|r| r.enabled) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        if !scheduled_now(db, &rule.rule_id, mode, now)? {
+            continue;
+        }
+        if let Err(err) = trigger_incremental_scan(rule.rule_id.clone()).await {
+            warn!(rule_id = %rule.rule_id, mode, "automatic scan failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+fn refresh_backup_watchers(state: &Arc<FfiRuntimeState>, life: &mut LifecycleState) {
+    stop_backup_watchers(life);
+    if life.role_mode == RoleMode::ServerOnly {
+        return;
+    }
     if state
         .client_db
         .get_setting(SETTING_SYNC_PAUSED)
@@ -990,14 +1178,13 @@ fn start_client_background_tasks(
     if let Ok(rules) = state.client_db.list_sync_rules() {
         let (watch_tx, mut watch_rx) = mpsc::channel::<WatchEvent>(64);
         let mut started = Vec::new();
+        let mut has_daily = false;
         for rule in rules.into_iter().filter(|r| r.enabled) {
-            let sched = state
-                .client_db
-                .get_setting(&format!("{SETTING_RULE_SCHEDULE_PREFIX}{}", rule.rule_id))
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "realtime".to_string());
-            if sched == "manual" {
+            let sched = rule_schedule(&state.client_db, &rule.rule_id);
+            if matches!(sched.as_deref(), Ok("daily")) {
+                has_daily = true;
+            }
+            if !matches!(sched.as_deref(), Ok("realtime")) {
                 continue;
             }
             let root = PathBuf::from(&rule.local_dir);
@@ -1008,14 +1195,32 @@ fn start_client_background_tasks(
                 }
             }
         }
-        if !started.is_empty() {
+        if !started.is_empty() || has_daily {
             life.watchers = started;
+            let app = Arc::clone(state);
             life.watcher_dispatch_task = Some(state.runtime.spawn(async move {
-                while let Some(ev) = watch_rx.recv().await {
+                let mut timer = tokio::time::interval(Duration::from_secs(60));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    let ev = tokio::select! {
+                        _ = timer.tick(), if has_daily => {
+                            if GLOBAL_STATE.get().is_some() && app.active_peer.read().await.is_some() {
+                                if let Err(err) = scan_due_rules(&app.client_db, "daily").await {
+                                    warn!("daily scheduler failed: {err}");
+                                }
+                            }
+                            continue;
+                        }
+                        Some(ev) = watch_rx.recv() => ev,
+                        else => break,
+                    };
                     let rule_id = match ev {
                         WatchEvent::PathsChanged { rule_id, .. } => rule_id,
                         WatchEvent::RescanRequired { rule_id, .. } => rule_id,
                     };
+                    if !matches!(scheduled_now(&app.client_db, &rule_id, "realtime", 0), Ok(true)) {
+                        continue;
+                    }
                     if let Err(err) = trigger_incremental_scan(rule_id.clone()).await {
                         warn!(rule_id = %rule_id, "auto incremental scan from watcher failed: {err}");
                     }
@@ -1023,71 +1228,110 @@ fn start_client_background_tasks(
             }));
         }
     }
+}
 
-    if let Some(peer) = active_peer {
-        life.heartbeat_task = Some(spawn_peer_heartbeat_task(state, peer.clone()));
-        let dynamic_addr = Arc::new(std::sync::RwLock::new(peer.addr));
-        let addr_sync_state = Arc::clone(state);
-        let addr_sync_target = Arc::clone(&dynamic_addr);
-        life.addr_sync_task = Some(state.runtime.spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                interval.tick().await;
-                if let Some(active) = addr_sync_state.active_peer.read().await.as_ref() {
-                    if let Ok(mut g) = addr_sync_target.write() {
-                        *g = active.addr;
-                    }
-                }
-            }
-        }));
-        life.reconnect_task = Some(state.reconnect.spawn_peer_loop(ReconnectTarget {
+fn lan_literal(origin: &str) -> Option<IpAddr> {
+    match origin_host(origin)?.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) if ip.is_private() => Some(ip.into()),
+        IpAddr::V6(ip) if ip.is_unique_local() => Some(ip.into()),
+        _ => None,
+    }
+}
+
+fn replacement_lan_origin(peer: &ActivePeerSession, seen: &DiscoveredPeer) -> Option<String> {
+    let previous = lan_literal(&peer.endpoint_base_url)?;
+    if seen.device_id != peer.device_id
+        || seen.port != peer.addr.port()
+        || seen.fingerprint.parse::<PeerFingerprint>().ok()? != peer.fingerprint
+        || seen.last_seen.elapsed() >= Duration::from_secs(30)
+    {
+        return None;
+    }
+    let origin = peer_origin(&seen.ip, seen.port).ok()?;
+    let next = lan_literal(&origin)?;
+    (previous.is_ipv4() == next.is_ipv4() && previous != next).then_some(origin)
+}
+
+async fn rediscover_lan_peer(state: &Arc<FfiRuntimeState>, id: &str) -> Result<()> {
+    if !state.reconnect.is_enabled() {
+        return Ok(());
+    }
+    let Some(previous) = state.active_peer.read().await.clone() else {
+        return Ok(());
+    };
+    // Leave configured DDNS, public/relay addresses and explicit port mappings alone.
+    if previous.device_id != id || lan_literal(&previous.endpoint_base_url).is_none() {
+        return Ok(());
+    }
+    let Some(origin) = poll_mdns_peers()?
+        .iter()
+        .find_map(|seen| replacement_lan_origin(&previous, seen))
+    else {
+        return Ok(());
+    };
+    let mut candidate = previous.clone();
+    candidate.endpoint_base_url = origin;
+    candidate.http = peer_http_client(previous.fingerprint)?;
+    // Discovery is just a hint. Authenticate with the existing TLS pin and signed
+    // challenge before replacing anything. A racing manual edit wins at commit.
+    let renewed = request_peer_session(state, &candidate).await?;
+    let mut life = state.lifecycle.lock().await;
+    if !state.reconnect.is_enabled() || life.role_mode == RoleMode::ServerOnly {
+        return Ok(());
+    }
+    if commit_verified_session(state, &previous, renewed.clone(), false).await? {
+        routes::remember(&state.client_db,&previous,None)?;
+        routes::remember(&state.client_db,&renewed,None)?;
+        wake_outbox_for_peer(state, id);
+        start_client_background_tasks(state, &mut life, Some(renewed));
+    }
+    Ok(())
+}
+
+fn start_peer_background_tasks(
+    state: &Arc<FfiRuntimeState>,
+    life: &mut LifecycleState,
+    peer: ActivePeerSession,
+) {
+    let mut rx = state.reconnect.subscribe();
+    life.heartbeat_task = Some(spawn_peer_heartbeat_task(state, peer.clone()));
+    life.reconnect_task = Some(state.reconnect.spawn_https_peer_loop(
+        ReconnectTarget {
             device_id: peer.device_id,
             addr: peer.addr,
-            dynamic_addr: Some(dynamic_addr),
-        }));
-        let mut rx = state.reconnect.subscribe();
-        let db = Arc::clone(&state.client_db);
-        let event_state = Arc::clone(state);
-        life.reconnect_event_task = Some(state.runtime.spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ReconnectEvent::PeerConnected { .. }) => {
-                        if let Ok(rules) = db.list_sync_rules() {
-                            for rule in rules.into_iter().filter(|r| r.enabled) {
-                                if let Err(err) =
-                                    trigger_incremental_scan(rule.rule_id.clone()).await
-                                {
-                                    warn!(
-                                        rule_id = %rule.rule_id,
-                                        "reconnect reconciliation failed: {err}"
-                                    );
-                                }
-                            }
-                        }
+            dynamic_addr: None,
+        },
+        peer.http,
+        peer.endpoint_base_url,
+    ));
+    let db = Arc::clone(&state.client_db);
+    let event_state = Arc::clone(state);
+    life.reconnect_event_task = Some(state.runtime.spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ReconnectEvent::PeerConnected { device_id, .. }) => {
+                    wake_outbox_for_peer(&event_state, &device_id);
+                    if let Err(err) = scan_due_rules(&db, "realtime").await {
+                        warn!("reconnect reconciliation failed: {err}");
                     }
-                    Ok(ReconnectEvent::PeerDisconnected { .. }) => {}
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, "reconnect event subscriber lagged");
-                        if event_state.reconnect.is_enabled() {
-                            if let Ok(rules) = db.list_sync_rules() {
-                                for rule in rules.into_iter().filter(|r| r.enabled) {
-                                    if let Err(err) =
-                                        trigger_incremental_scan(rule.rule_id.clone()).await
-                                    {
-                                        warn!(
-                                            rule_id = %rule.rule_id,
-                                            "lagged reconciliation failed: {err}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
+                Ok(ReconnectEvent::PeerDisconnected { device_id, .. }) => {
+                    if let Err(err) = routes::recover(&event_state, &device_id, false).await {
+                        debug!(%device_id, "no verified replacement LAN endpoint: {err}");
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "reconnect event subscriber lagged");
+                    if event_state.reconnect.is_enabled() {
+                        if let Err(err) = scan_due_rules(&db, "realtime").await {
+                            warn!("lagged reconciliation failed: {err}");
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
-        }));
-    }
+        }
+    }));
 }
 
 fn is_daemon_mode_active(explicit_daemon: bool) -> bool {
@@ -1206,7 +1450,6 @@ fn runtime_state_with_mode(explicit_daemon: bool) -> Result<Arc<FfiRuntimeState>
             watchers: Vec::new(),
             watcher_dispatch_task: None,
             reconnect_task: None,
-            addr_sync_task: None,
             reconnect_event_task: None,
             heartbeat_task: None,
         }),
@@ -1226,7 +1469,7 @@ fn runtime_state_with_mode(explicit_daemon: bool) -> Result<Arc<FfiRuntimeState>
             current_ssid: None,
             is_charging: !cfg!(target_os = "android"),
         })),
-        sync_inflight: Arc::new(AsyncMutex::new(HashSet::new())),
+        sync_inflight: Mutex::new(HashSet::new()),
         sync_engine_cache: AsyncMutex::new(None),
         fast_backup_mode: AtomicBool::new(false),
     });
@@ -1244,6 +1487,10 @@ fn runtime_state_with_mode(explicit_daemon: bool) -> Result<Arc<FfiRuntimeState>
             .get()
             .cloned()
             .ok_or_else(|| anyhow!("FFI runtime state initialization race"));
+    }
+    if !daemon_mode {
+        routes::start(&state);
+        crate::paired_sync::start(&state);
     }
 
     // 首次配置之后（存在 last_server_config + 加密密码）自动拉起存储服务，
@@ -1266,7 +1513,7 @@ pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output> {
 
 /// 供 Android 特权守护进程（Shizuku / Root）使用的全局 Tokio 执行入口：
 /// 初始化时强制处于守护进程服务端模式，不创建默认同步规则也不启动客户端目录监听。
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 pub(crate) fn block_on_daemon<F: Future>(future: F) -> Result<F::Output> {
     let state = runtime_state_with_mode(true)?;
     Ok(state.runtime.block_on(future))
@@ -1400,6 +1647,9 @@ async fn stop_local_server_gracefully(lifecycle: &mut LifecycleState) -> Result<
     // 先清缓存：服务端一停，内存会话表随之销毁，缓存 Cookie 已经无意义。
     lifecycle.local_admin_cookie = None;
     if let Some(mut handle) = lifecycle.server_handle.take() {
+        if let Some(app) = &handle.app_state {
+            app.desktop.stop();
+        }
         let _ = handle.stop_tx.send(true);
 
         match tokio::time::timeout(lanvault_server::SERVER_SHUTDOWN_TIMEOUT, &mut handle.task).await {
@@ -1618,19 +1868,18 @@ fn pairing_target(
     state: &FfiRuntimeState,
     input: &str,
     port: u16,
-) -> Result<(SocketAddr, PeerFingerprint)> {
+) -> Result<(String, PeerFingerprint)> {
     let (host, supplied_pin) = match input.trim().split_once('#') {
         Some((host, pin)) => (host, Some(pin.parse::<PeerFingerprint>()?)),
         None => (input.trim(), None),
     };
-    let ip: IpAddr = host.parse().context("invalid peer IP address")?;
-    if port == 0 {
-        bail!("peer port must be non-zero");
-    }
-    let addr = SocketAddr::new(ip, port);
+    let origin = peer_origin(host, port)?;
     if let Some(pin) = supplied_pin {
-        return Ok((addr, pin));
+        return Ok((origin, pin));
     }
+    let ip: IpAddr = origin_host(&origin)
+        .and_then(|host| host.parse().ok())
+        .context("verify the fingerprint displayed on the other device before DNS pairing")?;
     let mut matching = state
         .client_db
         .list_trusted_peers()?
@@ -1645,7 +1894,7 @@ fn pairing_target(
                 && peer.last_port == Some(port)
         });
     match (matching.next(), matching.next()) {
-        (Some(peer), None) => Ok((addr, trusted_peer_fingerprint(&peer)?)),
+        (Some(peer), None) => Ok((origin, trusted_peer_fingerprint(&peer)?)),
         _ => bail!("verify the fingerprint displayed on the other device before pairing"),
     }
 }
@@ -1653,6 +1902,7 @@ fn pairing_target(
 async fn finalize_paired_peer(
     state: &Arc<FfiRuntimeState>,
     addr: SocketAddr,
+    endpoint_base_url: String,
     fingerprint: PeerFingerprint,
     http: Client,
     challenge: &str,
@@ -1746,7 +1996,6 @@ async fn finalize_paired_peer(
         revoked_at: None,
     })?;
 
-    let endpoint_base_url = format!("https://{addr}");
     let default_vault_id =
         fetch_remote_default_vault_id(&http, &endpoint_base_url, body.session_cookie.as_deref())
             .await;
@@ -1769,6 +2018,7 @@ async fn finalize_paired_peer(
     )?;
     *state.active_peer.write().await = Some(session.clone());
     upsert_peer_session(state, session.clone()).await?;
+    routes::remember(&state.client_db, &session, None)?;
     // 配对成功的瞬间即视为一次握手：两端状态机从这一刻起就一致。
     if let Ok(mut guard) = state.peer_last_heartbeat.lock() {
         guard.insert(session.device_id.clone(), Instant::now());
@@ -1788,7 +2038,7 @@ pub async fn pair_with_pin(ip: String, port: u16, pin: String) -> Result<String>
     }
 
     let state = runtime_state()?;
-    let (socket_addr, fingerprint) = pairing_target(&state, &ip, port)?;
+    let (origin, fingerprint) = pairing_target(&state, &ip, port)?;
     let http = peer_http_client(fingerprint)?;
     let kex = SessionKeyExchange::new();
     let client_ed25519_pubkey = state.client_identity.public_key_bytes();
@@ -1804,7 +2054,7 @@ pub async fn pair_with_pin(ip: String, port: u16, pin: String) -> Result<String>
     );
     let client_signature = state.client_identity.sign(&identity_message);
 
-    let url = format!("https://{socket_addr}/api/peers/pair");
+    let url = format!("{origin}/api/peers/pair");
 
     let resp = http
         .post(&url)
@@ -1827,10 +2077,12 @@ pub async fn pair_with_pin(ip: String, port: u16, pin: String) -> Result<String>
         );
     }
 
+    let socket_addr = resp.remote_addr().context("missing pairing socket address")?;
     let body: PairPinResponse = resp.json().await.context("invalid pairing response JSON")?;
     let device_id = finalize_paired_peer(
         &state,
         socket_addr,
+        origin,
         fingerprint,
         http,
         &pin,
@@ -1851,7 +2103,7 @@ pub async fn request_pairing(ip: String, port: u16) -> Result<String> {
     let _probe = lanvault_core::ProbeGuard::start("rust.ffi", "ffi.request_pairing", None);
 
     let state = runtime_state()?;
-    let (socket_addr, fingerprint) = pairing_target(&state, &ip, port)?;
+    let (origin, fingerprint) = pairing_target(&state, &ip, port)?;
     let http = peer_http_client(fingerprint)?;
     let kex = SessionKeyExchange::new();
     let client_ed25519_pubkey = state.client_identity.public_key_bytes();
@@ -1870,7 +2122,7 @@ pub async fn request_pairing(ip: String, port: u16) -> Result<String> {
     );
     let client_signature = state.client_identity.sign(&identity_message);
 
-    let init_url = format!("https://{socket_addr}/api/peers/pair-request");
+    let init_url = format!("{origin}/api/peers/pair-request");
     let init_resp = http
         .post(&init_url)
         .json(&PairRequestInitiatePayload {
@@ -1896,7 +2148,7 @@ pub async fn request_pairing(ip: String, port: u16) -> Result<String> {
         .json()
         .await
         .context("invalid pair-request response JSON")?;
-    let status_url = format!("https://{socket_addr}/api/peers/pair-status");
+    let status_url = format!("{origin}/api/peers/pair-status");
     let deadline = Instant::now() + Duration::from_secs(init_body.expires_in_secs.clamp(10, 90));
 
     loop {
@@ -1922,6 +2174,7 @@ pub async fn request_pairing(ip: String, port: u16) -> Result<String> {
             );
         }
 
+        let socket_addr = poll_resp.remote_addr().context("missing pairing socket address")?;
         let status_body: PairRequestStatusResponse = poll_resp
             .json()
             .await
@@ -1938,6 +2191,7 @@ pub async fn request_pairing(ip: String, port: u16) -> Result<String> {
                 let device_id = finalize_paired_peer(
                     &state,
                     socket_addr,
+                    origin,
                     fingerprint,
                     http,
                     &nonce,
@@ -2063,6 +2317,36 @@ pub async fn enable_auto_reconnect(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// IPv6 listening is opt-in. Toggling it never interrupts active transfers.
+pub(crate) async fn dual_stack_state(enabled: Option<bool>) -> Result<(bool, bool)> {
+    let state = runtime_state()?;
+    let life = state.lifecycle.lock().await;
+    if let Some(value) = enabled {
+        state.client_db.set_setting(SETTING_DUAL_STACK, if value { "1" } else { "0" })?;
+    }
+    let enabled = state.client_db.get_setting(SETTING_DUAL_STACK)?.as_deref() == Some("1");
+    let active = life.server_handle.as_ref().is_some_and(|handle| !handle.task.is_finished())
+        && life.last_server_config.as_ref().is_some_and(|cfg| cfg.bind_addr == "dual");
+    Ok((enabled, active))
+}
+
+/// Read the app UID's setting before crossing Binder. A boot receiver must not
+/// initialize the Flutter runtime or autostart a competing in-process server.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn app_dual_stack_setting() -> Result<bool> {
+    let db = match GLOBAL_STATE.get() {
+        Some(state) => Arc::clone(&state.client_db),
+        None => {
+            let path = client_data_dir().join("client_state.db");
+            if !path.is_file() {
+                return Ok(false);
+            }
+            Database::shared(&path)?
+        }
+    };
+    Ok(db.get_setting(SETTING_DUAL_STACK)?.as_deref() == Some("1"))
+}
+
 /// 供 Android 特权守护进程（Shizuku / Root）启动本地服务端：
 /// 强制进入守护进程服务端模式，不初始化默认同步规则且不启动客户端后台任务。
 pub async fn start_local_server_for_daemon(
@@ -2071,7 +2355,7 @@ pub async fn start_local_server_for_daemon(
     web_password: String,
     requested_port: Option<u16>,
 ) -> Result<u16> {
-    start_local_server_internal(vault_path, quota_gb, web_password, requested_port, true).await
+    start_local_server_internal(vault_path, quota_gb, web_password, requested_port, Some(false)).await
 }
 
 /// 内部复用入口：支持 Android JNI 透传指定监听端口，同时被 `start_local_server` 复用。
@@ -2081,16 +2365,17 @@ pub async fn start_local_server_with_port(
     web_password: String,
     requested_port: Option<u16>,
 ) -> Result<u16> {
-    start_local_server_internal(vault_path, quota_gb, web_password, requested_port, false).await
+    start_local_server_internal(vault_path, quota_gb, web_password, requested_port, None).await
 }
 
-async fn start_local_server_internal(
+pub(crate) async fn start_local_server_internal(
     vault_path: String,
     quota_gb: u64,
     web_password: String,
     requested_port: Option<u16>,
-    daemon_mode: bool,
+    daemon_dual_stack: Option<bool>,
 ) -> Result<u16> {
+    let daemon_mode = daemon_dual_stack.is_some();
     let trimmed_vault = vault_path.trim();
     if trimmed_vault.is_empty() {
         bail!("vault_path must not be empty");
@@ -2140,8 +2425,12 @@ async fn start_local_server_internal(
     }
 
     let db_path = root.join("index.db");
+    let dual_stack = match daemon_dual_stack {
+        Some(enabled) => enabled,
+        None => state.client_db.get_setting(SETTING_DUAL_STACK)?.as_deref() == Some("1"),
+    };
     let config = ServerConfig {
-        bind_addr: "0.0.0.0".to_string(),
+        bind_addr: if dual_stack { "dual" } else { "0.0.0.0" }.to_string(),
         port,
         vault_root: root.clone(),
         default_quota_bytes: quota_bytes,
@@ -2413,20 +2702,52 @@ pub fn subscribe_sync_progress(sink: StreamSink<SyncProgressEvent>) -> Result<()
     Ok(())
 }
 
+// A watcher is cancelled on role/schedule changes. Its in-flight marker must
+// follow the future's lifetime, including cancellation during an upload.
+pub(crate) struct SyncRun<'a> {
+    app: &'a FfiRuntimeState,
+    id: String,
+}
+
+impl FfiRuntimeState {
+    pub(crate) fn begin_sync(&self, id: &str) -> Result<SyncRun<'_>> {
+        let mut jobs = self
+            .sync_inflight
+            .lock()
+            .map_err(|_| anyhow!("sync state unavailable"))?;
+        if !jobs.insert(id.to_string()) {
+            bail!("sync rule `{id}` is already running");
+        }
+        Ok(SyncRun {
+            app: self,
+            id: id.to_string(),
+        })
+    }
+}
+
+impl Drop for SyncRun<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.app.sync_inflight.lock() {
+            jobs.remove(&self.id);
+        }
+    }
+}
+
 /// 7. 手动触发指定同步规则的全量元数据 Diff 扫描与增量上传（独立使用 `client_state.db`，`client_only` 模式下完全可用）。
 pub async fn trigger_incremental_scan(rule_id: String) -> Result<()> {
     let state = runtime_state()?;
     if rule_id.trim().is_empty() {
         bail!("rule_id must not be empty");
     }
-    {
-        let mut in_flight = state.sync_inflight.lock().await;
-        if !in_flight.insert(rule_id.clone()) {
-            bail!("sync rule `{rule_id}` is already running");
-        }
-    }
+    let _running = state.begin_sync(&rule_id)?;
     let result = trigger_incremental_scan_inner(rule_id.clone()).await;
-    state.sync_inflight.lock().await.remove(&rule_id);
+    if result.is_ok() && rule_schedule(&state.client_db, &rule_id)? == "daily" {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        state.client_db.set_setting(
+            &format!("{SETTING_DAILY_SUCCESS_PREFIX}{rule_id}"),
+            &now.to_string(),
+        )?;
+    }
     if let Err(err) = &result {
         let previous = {
             let guard = state
@@ -2541,8 +2862,8 @@ async fn trigger_incremental_scan_inner(rule_id: String) -> Result<()> {
     let environment = state.environment.read().await.clone();
     let engine = {
         let mut cache = state.sync_engine_cache.lock().await;
-        if let Some((addr, pin, existing)) = cache.as_ref() {
-            if *addr == peer.addr && *pin == peer.fingerprint {
+        if let Some((origin, pin, existing)) = cache.as_ref() {
+            if *origin == peer.endpoint_base_url && *pin == peer.fingerprint {
                 existing
                     .update_session_cookie(peer.session_cookie.clone())
                     .await;
@@ -2562,7 +2883,7 @@ async fn trigger_incremental_scan_inner(rule_id: String) -> Result<()> {
                     peer.fingerprint,
                 )?);
                 created.set_fast_mode(state.fast_backup_mode.load(Ordering::Relaxed));
-                *cache = Some((peer.addr, peer.fingerprint, Arc::clone(&created)));
+                *cache = Some((peer.endpoint_base_url.clone(), peer.fingerprint, Arc::clone(&created)));
                 created
             }
         } else {
@@ -2577,14 +2898,15 @@ async fn trigger_incremental_scan_inner(rule_id: String) -> Result<()> {
                 peer.fingerprint,
             )?);
             created.set_fast_mode(state.fast_backup_mode.load(Ordering::Relaxed));
-            *cache = Some((peer.addr, peer.fingerprint, Arc::clone(&created)));
+            *cache = Some((peer.endpoint_base_url.clone(), peer.fingerprint, Arc::clone(&created)));
             created
         }
     };
 
     let mut engine_rx = engine.subscribe_progress();
     let forward_state = Arc::clone(&state);
-    let forwarder = tokio::spawn(async move {
+    let mut forwarder = tokio::task::JoinSet::new();
+    forwarder.spawn(async move {
         while let Ok(ev) = engine_rx.recv().await {
             let ffi_ev = SyncProgressEvent {
                 rule_id: ev.rule_id,
@@ -2615,7 +2937,7 @@ async fn trigger_incremental_scan_inner(rule_id: String) -> Result<()> {
                 .await;
         }
     }
-    forwarder.abort();
+    forwarder.abort_all();
     let summary = sync_result?;
 
     emit_progress(
@@ -2741,7 +3063,7 @@ pub async fn import_vault_key_backup(passphrase: String, backup_json: String) ->
     .await
     .context("import_vault_key_backup worker panicked")??;
     let state = runtime_state()?;
-    if !state.sync_inflight.lock().await.is_empty() {
+    if !state.sync_inflight.lock().map_err(|_| anyhow!("sync state unavailable"))?.is_empty() {
         bail!("cannot replace the vault key while sync jobs are running");
     }
     let protection_key = state
@@ -2970,11 +3292,12 @@ pub async fn upsert_sync_rule(
     };
     state.client_db.upsert_sync_rule(&record)?;
 
-    let active_peer = state.active_peer.read().await.clone();
     let mut life = state.lifecycle.lock().await;
-    start_client_background_tasks(&state, &mut life, active_peer);
+    refresh_backup_watchers(&state, &mut life);
 
-    Ok(SyncRuleDto::from(record))
+    let mut dto = SyncRuleDto::from(record);
+    dto.schedule_mode = rule_schedule(&state.client_db, &dto.rule_id)?;
+    Ok(dto)
 }
 
 /// 14. 删除指定增量同步规则并刷新后台实时目录监听器。
@@ -2984,9 +3307,11 @@ pub async fn delete_sync_rule(rule_id: String) -> Result<bool> {
     }
     let state = runtime_state()?;
     let deleted = state.client_db.delete_sync_rule(rule_id.trim())?;
-    let active_peer = state.active_peer.read().await.clone();
+    for prefix in [SETTING_RULE_SCHEDULE_PREFIX, SETTING_DAILY_SUCCESS_PREFIX] {
+        state.client_db.delete_setting(&format!("{prefix}{}", rule_id.trim()))?;
+    }
     let mut life = state.lifecycle.lock().await;
-    start_client_background_tasks(&state, &mut life, active_peer);
+    refresh_backup_watchers(&state, &mut life);
     Ok(deleted)
 }
 
@@ -3032,7 +3357,7 @@ pub async fn report_client_log(
 }
 
 /// 为 Android Level 1/2 守护进程生成并持久化高熵随机管理密码（取代弱默认密码兜底）。
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 pub(crate) fn load_or_generate_jni_web_password(daemon_mode: bool) -> Result<String> {
     const KEY: &str = "jni_generated_web_password";
     const AAD: &[u8] = b"lanvault.local.jni-web-password.v1";
@@ -3243,11 +3568,10 @@ pub async fn list_paired_peers() -> Result<Vec<PairedPeerDto>> {
         .as_ref()
         .is_some_and(|a| online_ids.contains(&a.device_id));
 
+    let sessions = state.peer_sessions.read().await;
     for trusted in trusted_list {
-        let (ip, port) = match active.as_ref() {
-            Some(a) if a.device_id == trusted.device_id => {
-                (Some(a.addr.ip().to_string()), Some(a.addr.port()))
-            }
+        let (ip, port) = match sessions.get(&trusted.device_id) {
+            Some(a) => (origin_host(&a.endpoint_base_url).map(str::to_owned), Some(a.addr.port())),
             _ => (trusted.last_ip, trusted.last_port),
         };
         // 有活跃会话但握手失败时不算在线：避免"手机端显示电脑在线、电脑端却没这台手机"。
@@ -3275,7 +3599,7 @@ pub async fn list_paired_peers() -> Result<Vec<PairedPeerDto>> {
                 device_id: active.device_id.clone(),
                 device_name: active.device_id,
                 os_type: "peer".to_string(),
-                ip: Some(active.addr.ip().to_string()),
+                ip: origin_host(&active.endpoint_base_url).map(str::to_owned),
                 port: Some(active.addr.port()),
                 online: active_online,
                 last_seen_secs: Some(0),
@@ -3594,6 +3918,8 @@ pub struct VaultSummaryDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotSummaryDto {
     pub snapshot_id: String,
+    #[serde(default)]
+    pub rule_id: String,
     pub vault_id: String,
     pub device_id: String,
     pub retention_tier: String,
@@ -4156,7 +4482,7 @@ pub async fn get_system_overview() -> Result<SystemOverviewDto> {
 
     for peer in client_trusted_peers
         .into_iter()
-        .chain(server_trusted_peers.into_iter())
+        .chain(server_trusted_peers)
     {
         all_paired_ids.insert(peer.device_id.clone());
         if seen_peer_activity.insert(peer.device_id.clone()) {
@@ -4221,7 +4547,7 @@ pub async fn get_system_overview() -> Result<SystemOverviewDto> {
         });
     }
 
-    recent_activities.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    recent_activities.sort_by_key(|activity| std::cmp::Reverse(activity.timestamp));
     recent_activities.truncate(10);
 
     let sync_paused = state.client_db.get_setting(SETTING_SYNC_PAUSED)?.as_deref() == Some("1");
@@ -4399,6 +4725,7 @@ pub async fn list_snapshots(vault_id: Option<String>) -> Result<Vec<SnapshotSumm
             .into_iter()
             .map(|s| SnapshotSummaryDto {
                 snapshot_id: s.snapshot_id,
+                rule_id: s.rule_id,
                 vault_id: s.vault_id,
                 device_id: s.device_id,
                 retention_tier: s.retention_tier.as_str().to_string(),
@@ -4512,6 +4839,8 @@ pub async fn revoke_paired_peer(device_id: String) -> Result<RevokePeerResultDto
     let client_revoked = state.client_db.delete_trusted_peer(&target_id)?;
     let revoked_groups = state.client_db.revoke_peer_from_all_groups(&target_id)?;
     let cleared_session = remove_peer_session(&state, &target_id).await?;
+    state.client_db.delete_setting(&routes::key(&target_id))?;
+    state.client_db.delete_setting(&crate::paired_sync::key(&target_id))?;
 
     let cleared_active = {
         let mut active_guard = state.active_peer.write().await;
@@ -4542,6 +4871,7 @@ pub async fn revoke_paired_peer(device_id: String) -> Result<RevokePeerResultDto
     };
     if let Some(app_state) = app_state {
         app_state.online_peers.remove(&target_id);
+        app_state.desktop.revoke(&target_id);
         app_state.auth.revoke_device_sessions(&target_id);
     }
     if let Some((db_path, _, _)) = resolve_local_server_db_path(&state).await? {
@@ -4549,6 +4879,7 @@ pub async fn revoke_paired_peer(device_id: String) -> Result<RevokePeerResultDto
             let tid = target_id.clone();
             server_revoked = tokio::task::spawn_blocking(move || -> Result<bool> {
                 let server_db = Database::shared(&db_path)?;
+                server_db.delete_setting(&lanvault_server::web::paired_folder::key(&tid))?;
                 let peer_deleted = server_db.delete_trusted_peer(&tid)?;
                 let groups_revoked = server_db.revoke_peer_from_all_groups(&tid)?;
                 Ok(peer_deleted || groups_revoked > 0)
@@ -4636,9 +4967,8 @@ pub async fn toggle_sync_rule(rule_id: String, enabled: bool) -> Result<ToggleSy
     rule.enabled = enabled;
     state.client_db.upsert_sync_rule(&rule)?;
 
-    let active_peer = state.active_peer.read().await.clone();
     let mut life = state.lifecycle.lock().await;
-    start_client_background_tasks(&state, &mut life, active_peer);
+    refresh_backup_watchers(&state, &mut life);
 
     Ok(ToggleSyncRuleResultDto {
         rule_id: rule.rule_id,
@@ -4769,6 +5099,111 @@ pub async fn restore_snapshot(
     snapshot_id: String,
     target_dir: String,
 ) -> Result<RestoreSnapshotResultDto> {
+    restore_selection(snapshot_id, target_dir, None).await
+}
+
+/// A peer is queried only through its pinned client and authenticated session.
+async fn peer_snapshot_json(path: &str) -> Result<serde_json::Value> {
+    let state = runtime_state()?;
+    let mut peer = state.active_peer.read().await.clone()
+        .ok_or_else(|| anyhow!("当前没有已连接的存储设备"))?;
+    for attempt in 0..2 {
+        let http = peer_http_builder(peer.fingerprint)?
+            .read_timeout(Duration::from_secs(30)).build()?;
+        let cookie = peer.session_cookie.as_deref().unwrap_or_default();
+        let mut response = http.get(format!("{}{}", peer.endpoint_base_url, path))
+            .header("Cookie", format!("lv_session={cookie}")).send().await?;
+        if response.status().as_u16() == 401 && attempt == 0 {
+            peer = renew_peer_session(&state, &peer).await?;
+            continue;
+        }
+        response.error_for_status_ref()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > 72 * 1024 * 1024 {
+                bail!("远程目录过大");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(serde_json::from_slice(&body)?);
+    }
+    bail!("设备会话已失效")
+}
+
+pub async fn snapshot_holds(target: Option<(String, u32)>) -> Result<serde_json::Value> {
+    let state = runtime_state()?;
+    let (path, _, _) = resolve_local_server_db_path(&state).await?
+        .ok_or_else(|| anyhow!("请在保存快照的设备上设置保护期"))?;
+    if !path.exists() { bail!("本机尚未创建存储池"); }
+    tokio::task::spawn_blocking(move || {
+        let db = Database::shared(&path)?;
+        if let Some((id, days)) = target {
+            db.hold_snapshot(&id, days)?;
+        }
+        let holds: std::collections::BTreeMap<_,_> = db.snapshot_holds()?.into_iter().collect();
+        Ok(serde_json::json!({"ok":true, "holds": holds}))
+    }).await?
+}
+
+pub async fn peer_snapshots() -> Result<Vec<SnapshotSummaryDto>> {
+    let mut json = peer_snapshot_json("/api/snapshots?limit=200").await?;
+    Ok(serde_json::from_value(json["snapshots"].take())?)
+}
+
+pub async fn snapshot_index(id: String) -> Result<serde_json::Value> {
+    if id.is_empty() || id.len() > 128 ||
+        !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("invalid snapshot_id");
+    }
+    let state = runtime_state()?;
+    let mut manifest = None;
+    if let Some((path, _, _)) = resolve_local_server_db_path(&state).await? {
+        if path.exists() {
+            let key = id.clone();
+            manifest = tokio::task::spawn_blocking(move || -> Result<Option<SnapshotManifest>> {
+                let db = Database::shared(&path)?;
+                let Some(snap) = db.get_snapshot(&key)? else { return Ok(None) };
+                let data = load_snapshot_manifest(&VaultStore::new(db), &snap)?
+                    .ok_or_else(|| anyhow!("本地快照清单缺失或校验失败"))?;
+                Ok(Some(data))
+            }).await??;
+        }
+    }
+    let data = match manifest {
+        Some(m) => m,
+        None => {
+            let mut json = peer_snapshot_json(&format!("/api/snapshots/{id}/manifest")).await?;
+            serde_json::from_value(json["manifest"].take())?
+        }
+    };
+    if data.snapshot_id != id { bail!("快照标识不匹配"); }
+    let mut files = Vec::with_capacity(data.files.len());
+    for f in data.files {
+        validate_relative_snapshot_path(&f.rel_path)?;
+        let mut hash = lanvault_core::Blake3Hasher::new();
+        for chunk in f.chunk_hashes_hex { hash.update(chunk.as_bytes()); }
+        files.push(serde_json::json!({
+            "name": f.rel_path, "size": f.size, "time": f.mtime_ns / 1_000_000,
+            "digest": hash.finalize().to_hex().to_string()
+        }));
+    }
+    Ok(serde_json::json!({"ok":true,"files":files,"rule":data.rule_id}))
+}
+
+fn select_files(manifest: &mut SnapshotManifest, paths: Option<Vec<String>>) -> Result<()> {
+    let Some(paths) = paths else { return Ok(()) };
+    let mut desired: std::collections::HashSet<_> = paths.into_iter().collect();
+    if desired.is_empty() { bail!("未选择要恢复的文件"); }
+    manifest.files.retain(|file| desired.remove(&file.rel_path));
+    if !desired.is_empty() { bail!("所选文件不在此快照中"); }
+    Ok(())
+}
+
+pub async fn restore_selection(
+    snapshot_id: String,
+    target_dir: String,
+    paths: Option<Vec<String>>,
+) -> Result<RestoreSnapshotResultDto> {
     let snap_id = snapshot_id.trim().to_string();
     let target_trim = target_dir.trim().to_string();
     if snap_id.is_empty()
@@ -4815,8 +5250,10 @@ pub async fn restore_snapshot(
                 format!("failed to create restore directory {}", out_dir.display())
             })?;
 
-            let loaded_manifest = load_snapshot_manifest(&vault_store, &snap)?;
-            if loaded_manifest.is_none() && !snap.rule_id.is_empty() {
+            let mut loaded_manifest = load_snapshot_manifest(&vault_store, &snap)?;
+            if let Some(manifest) = loaded_manifest.as_mut() {
+                select_files(manifest, paths)?;
+            } else if paths.is_some() || !snap.rule_id.is_empty() {
                 bail!("snapshot manifest is missing or failed verification");
             }
 
@@ -4968,7 +5405,12 @@ pub async fn restore_snapshot(
             snapshot_id: String,
             manifest: SnapshotManifest,
         }
-        let remote: RemoteManifestResp = resp.json().await?;
+        let mut remote: RemoteManifestResp = resp.json().await?;
+        if remote.snapshot_id != snap_id || remote.manifest.snapshot_id != snap_id ||
+            remote.vault_id != remote.manifest.vault_id {
+            bail!("远端返回的快照或存储池与请求不符");
+        }
+        select_files(&mut remote.manifest, paths)?;
         let chunk_key = vault_key.derive_vault_chunk_key(&remote.vault_id);
         if remote.snapshot_id.is_empty()
             || remote.snapshot_id.len() > 128
@@ -5123,10 +5565,55 @@ pub async fn restore_snapshot(
 /// 38. 查询持久化传输历史（包含发送与接收记录）。
 pub async fn list_transfer_history(limit: Option<usize>) -> Result<Vec<TransferHistoryRecord>> {
     let state = runtime_state()?;
-    state
-        .client_db
-        .list_transfer_records(limit.unwrap_or(50))
-        .map_err(Into::into)
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let mut records = state.client_db.list_transfer_records(limit)?;
+    let local = {
+        let life = state.lifecycle.lock().await;
+        life.server_handle
+            .as_ref()
+            .and_then(|handle| handle.app_state.clone())
+    };
+    // The server owns its inbox in index.db. Keep the encrypted clipboard
+    // envelope there and decrypt only for the local app, never over HTTP.
+    let (db, key) = if let Some(server) = local {
+        (Arc::clone(&server.db), server.clipboard_key.clone())
+    } else if let Some((path, _, _)) = resolve_local_server_db_path(&state).await? {
+        let key_path = path.with_file_name("device.key");
+        if !path.is_file() || !key_path.is_file() {
+            return Ok(records);
+        }
+        let identity = DeviceIdentity::from_seed(&fs::read(key_path)?)?;
+        (
+            Database::shared(&path)?,
+            identity.derive_local_storage_key("clipboard-group"),
+        )
+    } else {
+        return Ok(records);
+    };
+    let mut received = db.list_received_transfers(limit)?;
+    for item in &mut received {
+        // Server and client history use independent SQLite row IDs.
+        item.id = -item.id;
+        if item.kind == "clipboard" {
+            if let Some(wire_hex) = item.content.take() {
+                let decoded = hex::decode(wire_hex)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|wire| Ok(decrypt_aead(&key, &wire, lanvault_core::CLIPBOARD_AAD)?))
+                    .and_then(|bytes| Ok(String::from_utf8(bytes)?));
+                match decoded {
+                    Ok(text) => item.content = Some(text),
+                    Err(err) => {
+                        warn!(id = item.id, %err, "inbox text could not be decrypted");
+                        item.title = "无法解密此条消息".to_string();
+                    }
+                }
+            }
+        }
+    }
+    records.extend(received);
+    records.sort_by_key(|item| std::cmp::Reverse(item.created_at));
+    records.truncate(limit);
+    Ok(records)
 }
 
 /// 39. 全局暂停或恢复自动增量备份监听。
@@ -5135,13 +5622,8 @@ pub async fn set_sync_paused(paused: bool) -> Result<bool> {
     state
         .client_db
         .set_setting(SETTING_SYNC_PAUSED, if paused { "1" } else { "0" })?;
-    let active_peer = state.active_peer.read().await.clone();
     let mut life = state.lifecycle.lock().await;
-    if paused {
-        stop_client_background_tasks(&mut life);
-    } else {
-        start_client_background_tasks(&state, &mut life, active_peer);
-    }
+    refresh_backup_watchers(&state, &mut life);
     Ok(paused)
 }
 
@@ -5188,5 +5670,96 @@ pub async fn set_sync_rule_schedule(rule_id: String, schedule_mode: String) -> R
         &format!("{SETTING_RULE_SCHEDULE_PREFIX}{trimmed_id}"),
         &normalized,
     )?;
+    let mut life = state.lifecycle.lock().await;
+    refresh_backup_watchers(&state, &mut life);
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod automatic_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_scans_obey_schedule_pause_and_persisted_last_success() {
+        let db = Database::open_in_memory().unwrap();
+        let mode = format!("{SETTING_RULE_SCHEDULE_PREFIX}test");
+        let check = |event, now| scheduled_now(&db, "test", event, now).unwrap();
+        assert!(check("realtime", 10));
+        assert!(!check("daily", 10));
+        db.set_setting(&mode, "manual").unwrap();
+        assert!(!check("manual", 10));
+        assert!(!check("realtime", 10));
+        assert!(!check("daily", 10));
+        db.set_setting(&mode, "daily").unwrap();
+        assert!(!check("realtime", 10));
+        assert!(check("daily", 10));
+        db.set_setting(&format!("{SETTING_DAILY_SUCCESS_PREFIX}test"), "10")
+            .unwrap();
+        assert!(!check("daily", 86_409));
+        assert!(check("daily", 86_410));
+        db.set_setting(SETTING_SYNC_PAUSED, "1").unwrap();
+        assert!(!check("daily", 86_410));
+        db.set_setting(&mode, "realtime").unwrap();
+        assert!(!check("realtime", 86_410));
+    }
+
+    #[test]
+    fn rediscovery_accepts_only_fresh_matching_private_endpoints() {
+        let fingerprint = "11".repeat(16);
+        let mut peer = ActivePeerSession {
+            device_id: "paired".into(),
+            addr: "192.168.1.2:7842".parse().unwrap(),
+            endpoint_base_url: "https://192.168.1.2:7842".into(),
+            fingerprint: fingerprint.parse().unwrap(),
+            http: Client::new(),
+            session_cookie: None,
+            channel_key: SymmetricKey::generate(),
+            default_vault_id: None,
+        };
+        let seen = DiscoveredPeer {
+            device_id: peer.device_id.clone(),
+            device_name: "NAS".into(),
+            os_type: "windows".into(),
+            ip: "192.168.1.3".into(),
+            port: 7842,
+            fingerprint,
+            last_seen: Instant::now(),
+        };
+        assert_eq!(
+            replacement_lan_origin(&peer, &seen).as_deref(),
+            Some("https://192.168.1.3:7842")
+        );
+        for invalid in [
+            DiscoveredPeer {
+                device_id: "unpaired".into(),
+                ..seen.clone()
+            },
+            DiscoveredPeer {
+                ip: "203.0.113.6".into(),
+                ..seen.clone()
+            },
+            DiscoveredPeer {
+                ip: "127.0.0.1".into(),
+                ..seen.clone()
+            },
+            DiscoveredPeer {
+                fingerprint: "22".repeat(16),
+                ..seen.clone()
+            },
+            DiscoveredPeer {
+                port: 17842,
+                ..seen.clone()
+            },
+            DiscoveredPeer {
+                last_seen: Instant::now() - Duration::from_secs(31),
+                ..seen.clone()
+            },
+        ] {
+            assert!(replacement_lan_origin(&peer, &invalid).is_none());
+        }
+        for origin in ["https://relay.example:7842", "https://203.0.113.2:7842"] {
+            peer.endpoint_base_url = origin.into();
+            assert!(replacement_lan_origin(&peer, &seen).is_none());
+        }
+    }
 }

@@ -210,8 +210,6 @@ pub fn pack_chunk_with_context(
     })
 }
 
-/// Verifies stored BLAKE3 integrity, decrypts if E2EE is active, and zstd-decompresses the chunk.
-
 /// 块压缩编码类型：`Zstd` 为默认压缩，`Raw` 跳过压缩（用于高熵媒体或快速模式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkCompression {
@@ -351,6 +349,7 @@ pub fn unpack_chunk_with_compression(
     }
 }
 
+/// Verifies stored BLAKE3 integrity, decrypts if E2EE is active, and zstd-decompresses the chunk.
 pub fn unpack_chunk(
     stored_bytes: &[u8],
     expected_stored_hash: &[u8; 32],

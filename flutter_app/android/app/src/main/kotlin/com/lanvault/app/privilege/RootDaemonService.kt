@@ -53,6 +53,7 @@ class RootDaemonService : RootService() {
             quotaGb: Long,
             port: Int,
             webPassword: String,
+            dualStack: Boolean,
         ): Boolean
 
         @JvmStatic
@@ -215,6 +216,7 @@ class RootDaemonService : RootService() {
             val reply = Parcel.obtain()
             try {
                 data.writeInterfaceToken(DESCRIPTOR)
+                data.writeInt(if (KeepAliveService.nativeDualStackEnabled()) 1 else 0)
                 binder.transact(TX_GRACEFUL_RESTART, data, reply, 0)
                 reply.readException()
                 return reply.readInt() == 1
@@ -254,6 +256,7 @@ class RootDaemonService : RootService() {
                 data.writeLong(quotaGb)
                 data.writeInt(port)
                 data.writeString(webPassword)
+                data.writeInt(if (KeepAliveService.nativeDualStackEnabled()) 1 else 0)
                 binder.transact(TX_START_SERVER, data, reply, 0)
                 reply.readException()
                 return reply.readInt() == 1
@@ -283,7 +286,8 @@ class RootDaemonService : RootService() {
                     val quotaGb = data.readLong()
                     val port = data.readInt()
                     val webPassword = data.readString()!!
-                    val ok = nativeStartRootServer(vaultPath, quotaGb, port, webPassword)
+                    val dualStack = data.dataAvail() >= 4 && data.readInt() == 1
+                    val ok = nativeStartRootServer(vaultPath, quotaGb, port, webPassword, dualStack)
                     if (ok) {
                         lastLaunch = LaunchConfig(vaultPath, quotaGb, port, webPassword)
                     }
@@ -294,6 +298,7 @@ class RootDaemonService : RootService() {
 
                 TX_GRACEFUL_RESTART -> {
                     data.enforceInterface(DESCRIPTOR)
+                    val dualStack = data.dataAvail() >= 4 && data.readInt() == 1
                     val launch = lastLaunch
                     val ok = launch != null &&
                         nativeGracefulRestartRootServer() &&
@@ -302,6 +307,7 @@ class RootDaemonService : RootService() {
                             launch.quotaGb,
                             launch.port,
                             launch.webPassword,
+                            dualStack,
                         )
                     if (ok) {
                         lastLaunch = launch

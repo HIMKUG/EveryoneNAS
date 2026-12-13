@@ -69,7 +69,7 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
     }
 
     final startOffset =
-        currentOffset.abs() < 0.5 ? 24 * direction : currentOffset;
+        currentOffset.abs() < 0.5 ? 5 * direction : currentOffset;
     final startOpacity = currentOffset.abs() < 0.5 ? 0.0 : currentOpacity;
     _controller.stop();
     _controller.value = 0;
@@ -115,7 +115,7 @@ class _SlideSwitchViewportState extends State<SlideSwitchViewport>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _controller.duration = NeuMotion.scaleDuration(
-      NeuMotion.pageEnterDuration,
+      const Duration(milliseconds: 90),
       NeuMotion.resolveSpeed(context),
       reduced: NeuMotion.isReduced(context),
     );

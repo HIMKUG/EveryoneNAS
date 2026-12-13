@@ -1,6 +1,6 @@
 //! Pure-Rust WOFF2 -> SFNT (OTF/TTF) decoder for untransformed OpenType CFF/TTF fonts.
 //!
-//! Decompresses bundled `.woff2` font assets (such as `SourceHanSansSC-Regular.woff2`)
+//! Decompresses bundled `.woff2` font assets
 //! into standard SFNT bytes so Flutter's `FontLoader` can register them natively across
 //! Windows and Android without platform-specific native Brotli `.dll`/`.so` dependencies.
 
@@ -295,15 +295,12 @@ mod tests {
     }
 
     #[test]
-    fn decodes_bundled_source_han_sans_woff2_if_present() {
+    fn decodes_bundled_source_han_sans_old_medium() {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let woff2_path = Path::new(manifest_dir)
-            .join("../../flutter_app/assets/fonts/SourceHanSansSC-Regular.woff2");
-        if !woff2_path.exists() {
-            return;
-        }
+            .join("../../flutter_app/assets/fonts/SourceHanSansOLD-Medium.woff2");
         let woff2_bytes = std::fs::read(&woff2_path).expect("read bundled woff2");
-        let sfnt = decode_woff2_to_sfnt(&woff2_bytes).expect("decode SourceHanSansSC woff2");
+        let sfnt = decode_woff2_to_sfnt(&woff2_bytes).expect("decode bundled WOFF2");
         assert_eq!(&sfnt[0..4], b"OTTO");
         assert_eq!(sfnt_checksum(&sfnt), 0xB1B0_AFBA);
     }

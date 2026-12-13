@@ -2,44 +2,66 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart'
+    show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'bridge/lanvault_bridge.dart';
 import 'bridge/window_chrome.dart';
 import 'features/backup/backup_screen.dart';
+import 'features/library/workspace.dart';
+import 'features/library/library_screen.dart';
 import 'features/clipboard/clipboard_screen.dart';
 import 'features/dashboard/dashboard_screen.dart';
+import 'features/intro/intro_policy.dart';
+import 'features/intro/intro_film.dart';
 import 'features/pairing/pairing_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/vault/vault_screen.dart';
 import 'theme/neu_theme.dart';
+import 'theme/nav_icons.dart';
+import 'theme/brand_mark.dart';
+import 'theme/workspace_light.dart';
 import 'theme/neu_toast.dart';
 import 'theme/appearance_controller.dart';
 import 'theme/motion_slide.dart';
 import 'theme/theme_reveal.dart';
-import 'widgets/device_switcher_pill.dart';
 import 'widgets/nav_rail_item.dart';
 import 'widgets/windows_title_bar.dart';
+import 'widgets/workspace_controls.dart';
+
+part 'widgets/workspace_navigation.dart';
 
 bool _isReportingError = false;
 bool _bundledFontLoaded = false;
 
-Future<void> _loadBundledAppFont() async {
+Future<void> loadBundledAppFonts() async {
   if (_bundledFontLoaded) return;
   try {
-    final woff2 =
-        await rootBundle.load('assets/fonts/SourceHanSansSC-Regular.woff2');
-    final sfnt = await LanVaultBridge.decodeWoff2ToSfnt(
-      woff2.buffer.asUint8List(woff2.offsetInBytes, woff2.lengthInBytes),
+    // 并行解码 Normal(350) / Medium(500) / Bold(700) 三份 WOFF2 并注册到同一家族，
+    // 使 Skia 按真实 OS/2 字重精确匹配分类提示、正文与粗体导航/标题，避免伪粗体或全等字重。
+    final decoded = await Future.wait<Uint8List>(
+      NeuTokens.appFontAssets.map((asset) async {
+        final woff2 = await rootBundle.load(asset);
+        return LanVaultBridge.decodeWoff2ToSfnt(
+          woff2.buffer.asUint8List(woff2.offsetInBytes, woff2.lengthInBytes),
+        );
+      }),
     );
-    if (sfnt.isEmpty) return;
     final loader = FontLoader(NeuTokens.appFontFamily);
-    loader.addFont(Future<ByteData>.value(ByteData.sublistView(sfnt)));
+    var loadedCount = 0;
+    for (final sfnt in decoded) {
+      if (sfnt.isNotEmpty) {
+        loader.addFont(Future<ByteData>.value(ByteData.sublistView(sfnt)));
+        loadedCount++;
+      }
+    }
+    if (loadedCount == 0) return;
     await loader.load();
     _bundledFontLoaded = true;
   } catch (error) {
-    debugPrint('SourceHanSansSC WOFF2 font load skipped: $error');
+    debugPrint('${NeuTokens.appFontFamily} WOFF2 font load skipped: $error');
   }
 }
 
@@ -73,6 +95,17 @@ void main() {
   runZonedGuarded<void>(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
+      LicenseRegistry.addLicense(() async* {
+        yield LicenseEntryWithLineBreaks(
+          const [
+            'Source Han Sans SC Normal',
+            'Source Han Sans Old Style Medium',
+            'Source Han Sans Old Style Bold',
+          ],
+          await rootBundle.loadString('assets/fonts/OFL.txt'),
+        );
+      });
+      final intro = IntroPolicy.instance.beginLaunch();
       final bridge = LanVaultBridge();
       appBridge = bridge;
 
@@ -98,8 +131,8 @@ void main() {
         return true;
       };
 
-      await _loadBundledAppFont().timeout(
-        const Duration(seconds: 3),
+      await loadBundledAppFonts().timeout(
+        const Duration(seconds: 6),
         onTimeout: () {},
       );
       final appearance = await AppearanceController.preload().timeout(
@@ -107,7 +140,8 @@ void main() {
         onTimeout: () => AppearanceController.memory(observeSystem: false),
       );
       appearance.resumeSystemObservation();
-      runApp(LanVaultApp(bridge: bridge, appearance: appearance));
+      runApp(LanVaultApp(
+          bridge: bridge, appearance: appearance, showIntro: await intro));
     },
     (Object error, StackTrace stack) {
       debugPrint('EveryoneNAS ZoneError: $error\n$stack');
@@ -127,21 +161,29 @@ class LanVaultApp extends StatefulWidget {
     super.key,
     required this.bridge,
     this.appearance,
+    this.showIntro = false,
   });
 
   final LanVaultBridge bridge;
   final AppearanceController? appearance;
+  final bool showIntro;
 
   @override
   State<LanVaultApp> createState() => _LanVaultAppState();
 }
 
 class _LanVaultAppState extends State<LanVaultApp> {
+  late bool _showIntro = widget.showIntro;
+  late final _launch = ValueNotifier<double>(_showIntro ? 0.0 : 1.0);
+  final _brandTarget = GlobalKey(debugLabel: 'workspace-brand-target');
   late final AppearanceController _appearance =
       widget.appearance ?? AppearanceController();
+  bool? _lastChromeDark;
+  Color? _lastChromeSurface;
 
   @override
   void dispose() {
+    _launch.dispose();
     if (widget.appearance == null) {
       _appearance.dispose();
     }
@@ -168,7 +210,32 @@ class _LanVaultAppState extends State<LanVaultApp> {
               // lerp light <-> dark produced a visible grey midpoint frame on
               // Windows; ThemeRevealHost now supplies the whole transition.
               themeAnimationDuration: Duration.zero,
-              home: LanVaultShell(bridge: widget.bridge),
+              home: BrandLanding(
+                  target: _showIntro ? _brandTarget : null,
+                  launch: _launch,
+                  child: LanVaultShell(bridge: widget.bridge)),
+              builder: (context, child) => Stack(
+                fit: StackFit.expand,
+                children: [
+                  WorkspaceLight(
+                      launch: _launch,
+                      child: ExcludeSemantics(
+                          excluding: _showIntro,
+                          child: ExcludeFocus(
+                              excluding: _showIntro,
+                              child: IgnorePointer(
+                                  ignoring: _showIntro, child: child)))),
+                  if (_showIntro)
+                    IntroFilm(
+                        landing: _brandTarget,
+                        onProgress: (t) => _launch.value = t,
+                        onFinished: () {
+                          if (!mounted) return;
+                          _launch.value = 1;
+                          setState(() => _showIntro = false);
+                        }),
+                ],
+              ),
             ),
           ),
         );
@@ -182,6 +249,11 @@ class _LanVaultAppState extends State<LanVaultApp> {
       return;
     }
     final dark = neu.isDark;
+    if (_lastChromeDark == dark && _lastChromeSurface == neu.surface) {
+      return;
+    }
+    _lastChromeDark = dark;
+    _lastChromeSurface = neu.surface;
     if (Platform.isAndroid) {
       SystemChrome.setSystemUIOverlayStyle(
         SystemUiOverlayStyle(
@@ -199,11 +271,11 @@ class _LanVaultAppState extends State<LanVaultApp> {
   }
 }
 
-/// 收敛后的 5 个顶级目的地：
-/// - 桌面侧栏展示全部 5 项（总览 / 备份 / 存储 / 传输 / 设置）；
-/// - 移动端底栏严控 4 项（总览 / 备份 / 存储 / 传输），右上角齿轮进入设置；
-/// - 设备切换升格为顶栏全局胶囊，精细设备管理与配对从胶囊底一键进入；
-/// - 历史版本与完整性校验收口进“备份”页内二级视角。
+/// 顶层工作区标签索引：
+/// - 桌面宽屏通顶侧栏按「总览 / 互联（设备、传输、远程桌面）/ 数据（存储、备份、历史版本）」组织 7 个固定入口，
+///   底部附服务状态脚标与独立设置目录（含返回工作台）；
+/// - 移动端与窄窗保留 5 项底部主导航（总览 / 设备 / 备份 / 存储 / 传输），顶部提供全局搜索、日夜切换与设置入口；
+/// - 细分功能（设备组、添加设备、备份位置、恢复记录等）在各自工作区内以分段或侧滑抽屉展开。
 enum _ShellTab {
   dashboard,
   devices,
@@ -219,12 +291,14 @@ class _NavItem {
     required this.label,
     required this.icon,
     required this.selectedIcon,
+    required this.glyph,
   });
 
   final _ShellTab tab;
   final String label;
   final IconData icon;
   final IconData selectedIcon;
+  final AppIconGlyph glyph;
 }
 
 class LanVaultShell extends StatefulWidget {
@@ -237,42 +311,171 @@ class LanVaultShell extends StatefulWidget {
 }
 
 class _LanVaultShellState extends State<LanVaultShell> {
+  late Library _library;
+  Future<void> _shareFromSystem(String? path) async {
+    if (path == null || path.isEmpty || !mounted) return;
+    try {
+      final peers = await widget.bridge.refreshPairedPeers();
+      if (!mounted) return;
+      if (peers.isEmpty) {
+        _openDeviceManager();
+        NeuToast.info(context, '请先配对接收设备');
+        return;
+      }
+      final target = await showNeuDialog<PairedPeerModel>(
+        context: context,
+        builder: (c) => NeuDialog(
+          title: '发送到设备',
+          subtitle: '选择要接收此文件的已配对设备',
+          maxWidth: 460,
+          actions: <Widget>[
+            NeuButton(
+              label: '取消',
+              onPressed: () => Navigator.of(c).pop(),
+            ),
+          ],
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              NeuCard(
+                inset: true,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Row(
+                  children: <Widget>[
+                    AppSvgIcon(
+                      AppIconGlyph.folder,
+                      size: 16,
+                      color: NeuTheme.of(c).textSecondary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Tooltip(
+                        message: path,
+                        child: Text(
+                          path,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(c).textTheme.bodySmall,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 300),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      for (var i = 0; i < peers.length; i++)
+                        WorkspaceObjectRow(
+                          title: peers[i].displayLabel,
+                          subtitle: peers[i].ip == null
+                              ? peers[i].osType
+                              : '${peers[i].osType} · ${formatEndpoint(peers[i].ip!, peers[i].port)}',
+                          status: NeuStatusBadge(
+                            label: peers[i].presenceLabel,
+                            tone: peers[i].online
+                                ? NeuStatusTone.healthy
+                                : NeuStatusTone.neutral,
+                          ),
+                          showChevron: true,
+                          showDivider: i < peers.length - 1,
+                          onTap: () => Navigator.of(c).pop(peers[i]),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (target == null || !mounted) return;
+      await widget.bridge.enqueueMessageFile(
+          targetDeviceIds: [target.deviceId], filePath: path);
+      if (!mounted) return;
+      widget.bridge.selectPeer(target.deviceId);
+      _selectTab(_ShellTab.transfer);
+    } catch (e) {
+      if (mounted) NeuToast.error(context, LanVaultBridge.formatUserError(e));
+    }
+  }
+
+  Future<void> _listenToSystemShares() async {
+    native.setMethodCallHandler((call) async {
+      if (call.method == 'sharedFile') {
+        await _shareFromSystem(call.arguments as String?);
+      }
+    });
+    try {
+      await _shareFromSystem(
+          await native.invokeMethod<String>('pendingShared'));
+    } on MissingPluginException {
+      // Test hosts and earlier runners have no shell integration.
+    }
+  }
+
+  void _openLibrary(int section, [String query = '']) {
+    Navigator.of(context).push(NeuSlidePageRoute<void>(
+      builder: (routeContext) => Material(
+          color: NeuTheme.of(routeContext).canvas,
+          child: Column(children: [
+            if (WindowChrome.isSupported)
+              const WindowsTitleBar(showRailSeam: false),
+            Expanded(
+                child: LibraryScreen(
+                    library: _library, section: section, query: query)),
+          ])),
+    ));
+  }
+
   static const List<_NavItem> _desktopDestinations = <_NavItem>[
     _NavItem(
       tab: _ShellTab.dashboard,
       label: '总览',
       icon: Icons.home_outlined,
       selectedIcon: Icons.home_rounded,
+      glyph: AppIconGlyph.overview,
     ),
     _NavItem(
       tab: _ShellTab.devices,
       label: '设备',
       icon: Icons.devices_outlined,
       selectedIcon: Icons.devices_rounded,
+      glyph: AppIconGlyph.devices,
     ),
     _NavItem(
       tab: _ShellTab.backup,
       label: '备份',
       icon: Icons.cloud_sync_outlined,
       selectedIcon: Icons.cloud_sync_rounded,
+      glyph: AppIconGlyph.backup,
     ),
     _NavItem(
       tab: _ShellTab.storage,
       label: '存储',
       icon: Icons.layers_outlined,
       selectedIcon: Icons.layers_rounded,
+      glyph: AppIconGlyph.storage,
     ),
     _NavItem(
       tab: _ShellTab.transfer,
       label: '传输',
       icon: Icons.chat_bubble_outline_rounded,
       selectedIcon: Icons.chat_bubble_rounded,
+      glyph: AppIconGlyph.transfer,
     ),
     _NavItem(
       tab: _ShellTab.settings,
       label: '设置',
       icon: Icons.settings_outlined,
       selectedIcon: Icons.settings_rounded,
+      glyph: AppIconGlyph.settings,
     ),
   ];
 
@@ -281,9 +484,15 @@ class _LanVaultShellState extends State<LanVaultShell> {
       .toList(growable: false);
 
   final GlobalKey _pagesStackKey = GlobalKey();
+  final _deviceSection = ValueNotifier<int>(0);
+  final _inspectPeerId = ValueNotifier<String?>(null);
+  final _inspectBackupRuleId = ValueNotifier<String?>(null);
+  final _settingsSection =
+      ValueNotifier<SettingsSection>(SettingsSection.general);
   final ValueNotifier<int> _backupSubTabNotifier = ValueNotifier<int>(0);
   final ValueNotifier<bool> _composerVisibleNotifier =
       ValueNotifier<bool>(true);
+  final _roleMode = ValueNotifier<RoleMode>(RoleMode.dual);
   late List<Widget> _pages;
   _ShellTab _selectedTab = _ShellTab.dashboard;
   _ShellTab _lastNonSettingsTab = _ShellTab.dashboard;
@@ -291,37 +500,120 @@ class _LanVaultShellState extends State<LanVaultShell> {
   final Set<String> _handledPairRequestIds = <String>{};
 
   void _openDeviceManager() {
+    _deviceSection.value = 0;
     _selectTab(_ShellTab.devices);
+  }
+
+  void _inspectPeerById(String deviceId) {
+    _deviceSection.value = 0;
+    _inspectPeerId.value = null;
+    _inspectPeerId.value = deviceId;
+    _selectTab(_ShellTab.devices);
+  }
+
+  void _inspectBackupRuleById(String ruleId) {
+    _backupSubTabNotifier.value = 0;
+    _inspectBackupRuleId.value = null;
+    _inspectBackupRuleId.value = ruleId;
+    _selectTab(_ShellTab.backup);
   }
 
   List<Widget> _buildPages(LanVaultBridge bridge) {
     return <Widget>[
       DashboardScreen(
         bridge: bridge,
+        onOpenLibrary: _openLibrary,
         onOpenSnapshots: () {
           _backupSubTabNotifier.value = 1;
           _selectTab(_ShellTab.backup);
         },
+        onOpenBackup: () => _navigate(_ShellTab.backup, 0),
+        onInspectBackupRule: _inspectBackupRuleById,
+        onOpenIntegrityCheck: () => _navigate(_ShellTab.backup, 5),
+        onOpenTransfer: () => _selectTab(_ShellTab.transfer),
         onOpenVault: () => _selectTab(_ShellTab.storage),
         onOpenPairing: _openDeviceManager,
+        onInspectPeer: (peer) => _inspectPeerById(peer.deviceId),
+        onAddDevice: () => _navigate(_ShellTab.devices, 1),
+        onOpenTransferTo: (peer) {
+          bridge.selectPeer(peer.deviceId);
+          _selectTab(_ShellTab.transfer);
+        },
         onOpenSettings: _openSettings,
+        onOpenServiceSettings: () =>
+            _navigate(_ShellTab.settings, SettingsSection.serviceDiag.index),
       ),
-      PairingScreen(bridge: bridge),
+      ValueListenableBuilder<int>(
+        valueListenable: _deviceSection,
+        builder: (context, section, _) => PairingScreen(
+          bridge: bridge,
+          section: section,
+          inspectPeerIdNotifier: _inspectPeerId,
+          onSectionChanged: (index) => _deviceSection.value = index,
+          onSend: (peer) {
+            bridge.selectPeer(peer.deviceId);
+            _selectTab(_ShellTab.transfer);
+          },
+        ),
+      ),
       BackupScreen(
         bridge: bridge,
         subTabNotifier: _backupSubTabNotifier,
+        inspectRuleIdNotifier: _inspectBackupRuleId,
       ),
       VaultScreen(
         bridge: bridge,
         onOpenSettings: _openSettings,
+        onOpenServiceSettings: () =>
+            _navigate(_ShellTab.settings, SettingsSection.serviceDiag.index),
       ),
       ClipboardScreen(
         bridge: bridge,
         onOpenDeviceManager: _openDeviceManager,
         composerVisible: _composerVisibleNotifier,
       ),
-      SettingsScreen(bridge: bridge),
+      ValueListenableBuilder<SettingsSection>(
+        valueListenable: _settingsSection,
+        builder: (context, section, _) => SettingsScreen(
+          bridge: bridge,
+          initialSection:
+              MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide
+                  ? section
+                  : null,
+          onSectionChanged: (value) => _settingsSection.value = value,
+        ),
+      ),
     ];
+  }
+
+  void _navigate(_ShellTab tab, int index) {
+    if (tab == _ShellTab.devices) _deviceSection.value = index;
+    if (tab == _ShellTab.backup) _backupSubTabNotifier.value = index;
+    if (tab == _ShellTab.settings) {
+      _settingsSection.value = SettingsSection.values[index];
+    }
+    _selectTab(tab);
+  }
+
+  Future<void> _search() async {
+    final result = await showNeuDialog<_SearchResult>(
+      context: context,
+      builder: (_) => _WorkspaceSearch(bridge: widget.bridge),
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case _SearchNavigateResult(:final destination):
+        if (destination.index < 0) {
+          _openLibrary(-destination.index - 1, destination.keywords);
+        } else {
+          _navigate(destination.tab, destination.index);
+        }
+      case _SearchInspectPeerResult(:final peer):
+        _inspectPeerById(peer.deviceId);
+      case _SearchSendToPeerResult(:final peer):
+        widget.bridge.selectPeer(peer.deviceId);
+        _selectTab(_ShellTab.transfer);
+    }
   }
 
   void _openSettings() {
@@ -348,7 +640,10 @@ class _LanVaultShellState extends State<LanVaultShell> {
   @override
   void initState() {
     super.initState();
+    _library = Library(widget.bridge);
+    unawaited(_library.init());
     _pages = _buildPages(widget.bridge);
+    unawaited(_listenToSystemShares());
     widget.bridge.pendingPairRequestsNotifier
         .addListener(_onPendingPairRequests);
     unawaited(_hydratePersistedSettings());
@@ -358,6 +653,9 @@ class _LanVaultShellState extends State<LanVaultShell> {
   void didUpdateWidget(covariant LanVaultShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.bridge != widget.bridge) {
+      _library.dispose();
+      _library = Library(widget.bridge);
+      unawaited(_library.init());
       oldWidget.bridge.pendingPairRequestsNotifier
           .removeListener(_onPendingPairRequests);
       widget.bridge.pendingPairRequestsNotifier
@@ -368,16 +666,24 @@ class _LanVaultShellState extends State<LanVaultShell> {
 
   @override
   void dispose() {
+    native.setMethodCallHandler(null);
+    _library.dispose();
     widget.bridge.pendingPairRequestsNotifier
         .removeListener(_onPendingPairRequests);
+    _deviceSection.dispose();
+    _inspectPeerId.dispose();
+    _inspectBackupRuleId.dispose();
+    _settingsSection.dispose();
     _backupSubTabNotifier.dispose();
     _composerVisibleNotifier.dispose();
+    _roleMode.dispose();
     super.dispose();
   }
 
   Future<void> _hydratePersistedSettings() async {
     try {
       final role = await widget.bridge.getRoleMode();
+      _roleMode.value = role;
       await widget.bridge.getAutoReconnect();
       await widget.bridge.refreshPairedPeers();
       if (role.hasServer && !widget.bridge.serverRunningNotifier.value) {
@@ -413,7 +719,9 @@ class _LanVaultShellState extends State<LanVaultShell> {
   }
 
   Future<void> _showIncomingPairDialog(PendingPairRequestModel request) async {
-    var submitting = false;
+    // 区分正在提交的具体决策，确保加载指示器只出现在真正点击的按钮上；
+    // 隐藏右上角关闭键，防止高风险来访配对请求被误点 X 静默丢弃并永久忽略。
+    String? submittingAction;
     var resolved = false;
     var hasError = false;
     try {
@@ -423,15 +731,18 @@ class _LanVaultShellState extends State<LanVaultShell> {
         builder: (dialogContext) {
           return StatefulBuilder(
             builder: (context, setDialogState) {
+              final busy = submittingAction != null;
+              final neu = NeuTheme.of(context);
               return NeuDialog(
                 title: '收到设备配对请求',
-                subtitle: '确认后对方设备将自动完成安全配对，无需手动输入配对码',
+                subtitle: '请核对设备名称、来源 IP 与 32 位指纹；确认后对方将自动完成安全配对。',
+                showCloseButton: false,
                 actions: <Widget>[
                   if (hasError)
                     NeuButton(
                       label: '关闭',
                       tone: NeuButtonTone.neutral,
-                      onPressed: submitting
+                      onPressed: busy
                           ? null
                           : () {
                               if (dialogContext.mounted) {
@@ -442,10 +753,11 @@ class _LanVaultShellState extends State<LanVaultShell> {
                   NeuButton(
                     label: '拒绝',
                     tone: NeuButtonTone.neutral,
-                    onPressed: submitting
+                    loading: submittingAction == 'reject',
+                    onPressed: busy
                         ? null
                         : () async {
-                            setDialogState(() => submitting = true);
+                            setDialogState(() => submittingAction = 'reject');
                             try {
                               await widget.bridge.respondPairRequest(
                                 requestId: request.requestId,
@@ -465,7 +777,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
                             } catch (error) {
                               if (dialogContext.mounted) {
                                 setDialogState(() {
-                                  submitting = false;
+                                  submittingAction = null;
                                   hasError = true;
                                 });
                               }
@@ -480,13 +792,13 @@ class _LanVaultShellState extends State<LanVaultShell> {
                   ),
                   NeuButton(
                     label: '同意配对',
-                    icon: Icons.verified_user_rounded,
+                    glyph: AppIconGlyph.shieldCheck,
                     tone: NeuButtonTone.primary,
-                    loading: submitting,
-                    onPressed: submitting
+                    loading: submittingAction == 'accept',
+                    onPressed: busy
                         ? null
                         : () async {
-                            setDialogState(() => submitting = true);
+                            setDialogState(() => submittingAction = 'accept');
                             try {
                               await widget.bridge.respondPairRequest(
                                 requestId: request.requestId,
@@ -506,7 +818,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
                             } catch (error) {
                               if (dialogContext.mounted) {
                                 setDialogState(() {
-                                  submitting = false;
+                                  submittingAction = null;
                                   hasError = true;
                                 });
                               }
@@ -523,36 +835,61 @@ class _LanVaultShellState extends State<LanVaultShell> {
                 child: NeuCard(
                   inset: true,
                   padding: const EdgeInsets.all(14),
-                  child: Row(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      Builder(
-                        builder: (badgeContext) => NeuIconBadge(
-                          icon: request.osType.toLowerCase().contains('android')
-                              ? Icons.phone_android_rounded
-                              : Icons.computer_rounded,
-                          color: NeuTheme.of(badgeContext).accent,
-                          backgroundColor: NeuTheme.of(badgeContext).accentSoft,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              request.deviceName,
-                              style: Theme.of(context).textTheme.titleSmall,
+                      Row(
+                        children: <Widget>[
+                          NeuIconBadge(
+                            icon: request.osType
+                                    .toLowerCase()
+                                    .contains('android')
+                                ? Icons.phone_android_rounded
+                                : Icons.computer_rounded,
+                            color: neu.accent,
+                            backgroundColor: neu.accentSoft,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  request.deviceName,
+                                  style: Theme.of(context).textTheme.titleSmall,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${request.osType} · ${request.remoteIp}',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ],
                             ),
-                            const SizedBox(height: 2),
-                            Text(
-                              request.fingerprint.isEmpty
-                                  ? '${request.osType} · ${request.remoteIp}'
-                                  : '${request.osType} · ${request.remoteIp} · 指纹 ${request.fingerprint}',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
+                      if (request.fingerprint.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 12),
+                        Divider(height: 1, color: neu.dividerSubtle),
+                        const SizedBox(height: 10),
+                        Text(
+                          '对方设备指纹（请与对端核对一致）',
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          request.fingerprint,
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodySmall
+                              ?.copyWith(
+                                color: neu.textPrimary,
+                                fontFamily: 'monospace',
+                                fontWeight: FontWeight.w500,
+                              ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -585,15 +922,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
     );
   }
 
-  Widget _buildPageStack() {
-    return Stack(
-      fit: StackFit.expand,
-      children: <Widget>[
-        const _AmbientGlowBackdrop(),
-        _buildAnimatedPageContent(),
-      ],
-    );
-  }
+  Widget _buildPageStack() => _buildAnimatedPageContent();
 
   @override
   Widget build(BuildContext context) {
@@ -606,11 +935,15 @@ class _LanVaultShellState extends State<LanVaultShell> {
             children: <Widget>[
               _DesktopNavRail(
                 bridge: widget.bridge,
-                destinations: _desktopDestinations,
+                roleMode: _roleMode,
+                device: _deviceSection,
+                backup: _backupSubTabNotifier,
+                settings: _settingsSection,
+                onNavigate: _navigate,
+                onBack: _toggleMobileSettings,
+                onSearch: _search,
                 selectedTab: _selectedTab,
                 showBrandHeader: !hasCustomChrome,
-                onSelected: _selectTab,
-                onOpenDeviceManager: _openDeviceManager,
               ),
               Expanded(
                 child: _buildPageStack(),
@@ -622,13 +955,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
               _MobileTopBar(
                 title: _titleForTab(_selectedTab),
                 inSettings: _selectedTab == _ShellTab.settings,
-                devicePill: _selectedTab == _ShellTab.settings
-                    ? null
-                    : DeviceSwitcherPill(
-                        bridge: widget.bridge,
-                        compact: true,
-                        onOpenDeviceManager: _openDeviceManager,
-                      ),
+                onSearch: _search,
                 onToggleSettings: _toggleMobileSettings,
               ),
               Expanded(
@@ -637,103 +964,52 @@ class _LanVaultShellState extends State<LanVaultShell> {
             ],
           );
 
-    return Scaffold(
-      backgroundColor: neu.canvas,
-      body: hasCustomChrome
-          ? Column(
-              children: <Widget>[
-                WindowsTitleBar(
-                  centerWidget: DeviceSwitcherPill(
-                    bridge: widget.bridge,
-                    onOpenDeviceManager: _openDeviceManager,
-                  ),
-                ),
-                Expanded(
-                  child: SafeArea(top: false, child: content),
-                ),
-              ],
-            )
-          : SafeArea(child: content),
-      bottomNavigationBar: isWide
-          ? null
-          : _MobileNavBar(
-              destinations: _mobileDestinations,
-              selectedTab: _selectedTab,
-              onSelected: _selectTab,
-            ),
-    );
+    return CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+              _search,
+        },
+        child: Focus(
+            autofocus: true,
+            child: Scaffold(
+              backgroundColor: neu.canvas,
+              body: hasCustomChrome
+                  ? Column(
+                      children: <Widget>[
+                        WindowsTitleBar(
+                          centerWidget:
+                              isWide ? _SearchButton(onTap: _search) : null,
+                        ),
+                        Expanded(
+                          child: SafeArea(top: false, child: content),
+                        ),
+                      ],
+                    )
+                  : SafeArea(child: content),
+              bottomNavigationBar: isWide
+                  ? null
+                  : _MobileNavBar(
+                      destinations: _mobileDestinations,
+                      selectedTab: _selectedTab,
+                      onSelected: _selectTab,
+                    ),
+            )));
   }
 }
 
-/// 主内容区底层的极轻环境光晕，用静态径向渐变建立空间层次。
-class _AmbientGlowBackdrop extends StatelessWidget {
-  const _AmbientGlowBackdrop();
-
-  @override
-  Widget build(BuildContext context) {
-    final neu = NeuTheme.of(context);
-    final accentAlpha = neu.isDark ? 0.08 : 0.055;
-    final skyAlpha = neu.isDark ? 0.07 : 0.045;
-    return IgnorePointer(
-      child: RepaintBoundary(
-        child: ClipRect(
-          child: Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              Positioned(
-                top: -180,
-                right: -140,
-                width: 560,
-                height: 560,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: <Color>[
-                        neu.accent.withValues(alpha: accentAlpha),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                bottom: -220,
-                left: -160,
-                width: 620,
-                height: 620,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: <Color>[
-                        neu.chartSky.withValues(alpha: skyAlpha),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
+// 移动端与窄窗顶部标题栏：左置品牌标与当前页标题，右置搜索、日夜切换与设置入口（均为 48px 触达区）。
 class _MobileTopBar extends StatelessWidget {
   const _MobileTopBar({
     required this.title,
     required this.inSettings,
+    required this.onSearch,
     required this.onToggleSettings,
-    this.devicePill,
   });
 
   final String title;
   final bool inSettings;
+  final VoidCallback onSearch;
   final VoidCallback onToggleSettings;
-  final Widget? devicePill;
 
   @override
   Widget build(BuildContext context) {
@@ -744,251 +1020,137 @@ class _MobileTopBar extends StatelessWidget {
         compact ? 14 : 20,
         compact ? 8 : 10,
         compact ? 10 : 16,
-        compact ? 4 : 6,
+        compact ? 6 : 8,
       ),
-      color: neu.canvas,
+      decoration: BoxDecoration(
+        color: neu.canvas,
+        border: Border(
+          bottom: BorderSide(
+            color: neu.dividerSubtle.withValues(alpha: 0.65),
+          ),
+        ),
+      ),
       child: Row(
         children: <Widget>[
-          Text(
-            title,
-            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontSize: compact ? 20 : 23,
-                  fontWeight: FontWeight.w800,
-                ),
-          ),
-          SizedBox(width: compact ? 6 : 10),
+          if (!WindowChrome.isSupported) ...[
+            BrandLanding.mark(context, const BrandLogoMark(size: 24)),
+            const SizedBox(width: 10),
+          ],
           Expanded(
-            child: devicePill != null
-                ? Center(child: devicePill!)
-                : const SizedBox.shrink(),
-          ),
-          SizedBox(width: compact ? 6 : 10),
-          Semantics(
-            button: true,
-            label: neu.isDark ? '切换日间模式' : '切换夜间模式',
-            child: InkWell(
-              onTap: () => ThemeRevealHost.of(context).reveal(
-                context,
-                () => AppearanceScope.of(context).toggleLightDark(),
-              ),
-              borderRadius:
-                  const BorderRadius.all(Radius.circular(NeuRadius.pill)),
-              child: Container(
-                width: NeuTokens.minMobileTouchTarget,
-                height: NeuTokens.minMobileTouchTarget,
-                decoration: BoxDecoration(
-                  color: neu.surface,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: neu.hairlineBorder),
-                  boxShadow: neu.controlShadows,
-                ),
-                child: Icon(
-                  neu.isDark
-                      ? Icons.light_mode_outlined
-                      : Icons.dark_mode_outlined,
-                  size: 20,
-                  color: neu.textPrimary,
-                ),
+            child: BrandLanding.label(
+              context,
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      fontSize: compact ? 20 : 22,
+                      fontWeight: FontWeight.w700,
+                    ),
               ),
             ),
           ),
           SizedBox(width: compact ? 6 : 8),
           Semantics(
             button: true,
-            label: inSettings ? '返回' : '打开设置',
-            child: InkWell(
-              onTap: onToggleSettings,
-              borderRadius:
-                  const BorderRadius.all(Radius.circular(NeuRadius.pill)),
-              child: Container(
-                width: NeuTokens.minMobileTouchTarget,
-                height: NeuTokens.minMobileTouchTarget,
-                decoration: BoxDecoration(
-                  color: inSettings ? neu.accentSoft : neu.surface,
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: inSettings
-                        ? neu.accent.withValues(alpha: 0.35)
-                        : neu.hairlineBorder,
+            label: '搜索功能或设备',
+            child: Tooltip(
+              message: '搜索功能或设备',
+              child: InkWell(
+                onTap: onSearch,
+                borderRadius:
+                    const BorderRadius.all(Radius.circular(NeuRadius.pill)),
+                child: Container(
+                  width: NeuTokens.minMobileTouchTarget,
+                  height: NeuTokens.minMobileTouchTarget,
+                  decoration: BoxDecoration(
+                    color: neu.surface,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: neu.hairlineBorder),
+                    boxShadow: neu.controlShadows,
                   ),
-                  boxShadow: neu.controlShadows,
-                ),
-                child: Icon(
-                  inSettings
-                      ? Icons.arrow_back_rounded
-                      : Icons.settings_outlined,
-                  size: 20,
-                  color: inSettings ? neu.accent : neu.textPrimary,
+                  child: Center(
+                    child: AppSvgIcon(
+                      AppIconGlyph.search,
+                      size: 18,
+                      color: neu.textPrimary,
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DesktopNavRail extends StatelessWidget {
-  const _DesktopNavRail({
-    required this.bridge,
-    required this.destinations,
-    required this.selectedTab,
-    required this.onSelected,
-    required this.onOpenDeviceManager,
-    this.showBrandHeader = true,
-  });
-
-  final LanVaultBridge bridge;
-  final List<_NavItem> destinations;
-  final _ShellTab selectedTab;
-  final ValueChanged<_ShellTab> onSelected;
-  final VoidCallback onOpenDeviceManager;
-  final bool showBrandHeader;
-
-  @override
-  Widget build(BuildContext context) {
-    final neu = NeuTheme.of(context);
-    final primaryDestinations = destinations
-        .where((item) => item.tab != _ShellTab.settings)
-        .toList(growable: false);
-    final settingsIdx =
-        destinations.indexWhere((item) => item.tab == _ShellTab.settings);
-    final settingsDestination =
-        settingsIdx >= 0 ? destinations[settingsIdx] : null;
-    return Container(
-      width: 212,
-      padding: const EdgeInsets.fromLTRB(14, 18, 14, 16),
-      decoration: BoxDecoration(
-        color: neu.chromeSurface,
-        border: Border(
-          right: BorderSide(color: neu.hairlineBorder, width: 1),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          if (showBrandHeader) ...<Widget>[
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: BrandLogoFull(height: 36),
-              ),
-            ),
-            const SizedBox(height: 12),
-            DeviceSwitcherPill(
-              bridge: bridge,
-              onOpenDeviceManager: onOpenDeviceManager,
-            ),
-            const SizedBox(height: 18),
-          ],
-          Builder(
-            builder: (context) {
-              const itemHeight = 44.0;
-              const gap = 6.0;
-              final selectedIdx =
-                  primaryDestinations.indexWhere((d) => d.tab == selectedTab);
-              final hasPrimarySelection = selectedIdx >= 0;
-              return Stack(
-                clipBehavior: Clip.hardEdge,
-                children: <Widget>[
-                  AnimatedPositioned(
-                    duration: NeuMotion.resolveState(context),
-                    curve: NeuMotion.resolveStateCurve(context),
-                    top: hasPrimarySelection
-                        ? selectedIdx * (itemHeight + gap)
-                        : -(itemHeight + gap),
-                    left: 0,
-                    right: 0,
-                    height: itemHeight,
-                    child: AnimatedOpacity(
-                      opacity: hasPrimarySelection ? 1 : 0,
-                      duration: NeuMotion.resolveState(context),
-                      curve: NeuMotion.resolveStateCurve(context),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: neu.primaryGradient,
-                          borderRadius:
-                              const BorderRadius.all(Radius.circular(12)),
-                          boxShadow: neu.primaryButtonShadows,
-                        ),
+          if (!WindowChrome.isSupported) ...<Widget>[
+            SizedBox(width: compact ? 6 : 8),
+            Builder(
+              builder: (toggleContext) => Semantics(
+                button: true,
+                label: neu.isDark ? '切换日间模式' : '切换夜间模式',
+                child: Tooltip(
+                  message: neu.isDark ? '切换日间模式' : '切换夜间模式',
+                  child: InkWell(
+                    onTap: () => ThemeRevealHost.of(toggleContext).reveal(
+                      toggleContext,
+                      () => AppearanceScope.of(toggleContext).toggleLightDark(),
+                    ),
+                    borderRadius:
+                        const BorderRadius.all(Radius.circular(NeuRadius.pill)),
+                    child: Container(
+                      width: NeuTokens.minMobileTouchTarget,
+                      height: NeuTokens.minMobileTouchTarget,
+                      decoration: BoxDecoration(
+                        color: neu.surface,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: neu.hairlineBorder),
+                        boxShadow: neu.controlShadows,
+                      ),
+                      child: Icon(
+                        neu.isDark
+                            ? Icons.light_mode_outlined
+                            : Icons.dark_mode_outlined,
+                        size: 20,
+                        color: neu.textPrimary,
                       ),
                     ),
                   ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      for (var i = 0;
-                          i < primaryDestinations.length;
-                          i++) ...<Widget>[
-                        NavRailItem(
-                          label: primaryDestinations[i].label,
-                          icon: primaryDestinations[i].icon,
-                          selectedIcon: primaryDestinations[i].selectedIcon,
-                          selected: primaryDestinations[i].tab == selectedTab,
-                          onTap: () => onSelected(primaryDestinations[i].tab),
-                          paintSelectedSurface: false,
-                        ),
-                        if (i < primaryDestinations.length - 1)
-                          const SizedBox(height: gap),
-                      ],
-                    ],
-                  ),
-                ],
-              );
-            },
-          ),
-          const Spacer(),
-          if (settingsDestination != null) ...<Widget>[
-            NavRailItem(
-              label: settingsDestination.label,
-              icon: settingsDestination.icon,
-              selectedIcon: settingsDestination.selectedIcon,
-              selected: settingsDestination.tab == selectedTab,
-              onTap: () => onSelected(settingsDestination.tab),
-              paintSelectedSurface: true,
+                ),
+              ),
             ),
-            const SizedBox(height: NeuSpace.sm),
-            Divider(height: 1, color: neu.dividerSubtle),
-            const SizedBox(height: NeuSpace.sm),
           ],
-          ValueListenableBuilder<bool>(
-            valueListenable: bridge.serverRunningNotifier,
-            builder: (context, running, _) {
-              return InkWell(
-                onTap: () => onSelected(_ShellTab.settings),
-                borderRadius: const BorderRadius.all(Radius.circular(12)),
+          SizedBox(width: compact ? 6 : 8),
+          Semantics(
+            button: true,
+            label: inSettings ? '返回' : '打开设置',
+            child: Tooltip(
+              message: inSettings ? '返回工作台' : '打开设置',
+              child: InkWell(
+                onTap: onToggleSettings,
+                borderRadius:
+                    const BorderRadius.all(Radius.circular(NeuRadius.pill)),
                 child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  width: NeuTokens.minMobileTouchTarget,
+                  height: NeuTokens.minMobileTouchTarget,
                   decoration: BoxDecoration(
-                    color: neu.insetSurface,
-                    borderRadius: const BorderRadius.all(Radius.circular(12)),
-                    border: Border.all(color: neu.hairlineBorder),
+                    color: inSettings ? neu.accentSoft : neu.surface,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: inSettings
+                          ? neu.accent.withValues(alpha: 0.35)
+                          : neu.hairlineBorder,
+                    ),
+                    boxShadow: neu.controlShadows,
                   ),
-                  child: Row(
-                    children: <Widget>[
-                      _ServerPulseDot(running: running),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          running
-                              ? '本地服务运行中 :${LanVaultBridge.defaultServerPort}'
-                              : '本地服务未启动',
-                          overflow: TextOverflow.ellipsis,
-                          style:
-                              Theme.of(context).textTheme.labelMedium?.copyWith(
-                                    color: neu.textSecondary,
-                                    fontSize: 11.5,
-                                  ),
-                        ),
-                      ),
-                    ],
+                  child: Center(
+                    child: AppSvgIcon(
+                      inSettings ? AppIconGlyph.back : AppIconGlyph.settings,
+                      size: 19,
+                      color: inSettings ? neu.accent : neu.textPrimary,
+                      active: inSettings,
+                    ),
                   ),
                 ),
-              );
-            },
+              ),
+            ),
           ),
         ],
       ),
@@ -996,93 +1158,8 @@ class _DesktopNavRail extends StatelessWidget {
   }
 }
 
-/// 本地服务在线呼吸灯：8px 绿点外发光 + 克制脉冲。
-///
-/// 使用定时切换隐式动画而非常驻 Ticker，保证减弱动态效果与测试环境
-/// 都能在动画结束后及时进入静态状态。
-class _ServerPulseDot extends StatefulWidget {
-  const _ServerPulseDot({required this.running});
-
-  final bool running;
-
-  @override
-  State<_ServerPulseDot> createState() => _ServerPulseDotState();
-}
-
-class _ServerPulseDotState extends State<_ServerPulseDot> {
-  Timer? _pulseTimer;
-  bool _bright = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncPulseTimer();
-  }
-
-  @override
-  void didUpdateWidget(covariant _ServerPulseDot oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.running != widget.running) {
-      _syncPulseTimer();
-    }
-  }
-
-  void _syncPulseTimer() {
-    final shouldAnimate = widget.running && !NeuMotion.isReduced(context);
-    if (!shouldAnimate) {
-      _pulseTimer?.cancel();
-      _pulseTimer = null;
-      _bright = false;
-      return;
-    }
-    _pulseTimer ??= Timer.periodic(NeuMotion.pulsePeriod, (_) {
-      if (mounted) setState(() => _bright = !_bright);
-    });
-  }
-
-  @override
-  void dispose() {
-    _pulseTimer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final neu = NeuTheme.of(context);
-    final reduced = NeuMotion.isReduced(context);
-    final active = widget.running && !reduced;
-    final duration = reduced ? Duration.zero : NeuMotion.pulseBlend;
-    final glowAlpha =
-        !widget.running ? 0.0 : (reduced ? 0.18 : (_bright ? 0.32 : 0.12));
-    return AnimatedScale(
-      scale: active && _bright ? 1.14 : 1.0,
-      duration: duration,
-      curve: NeuMotion.pulseCurve,
-      child: AnimatedContainer(
-        duration: duration,
-        curve: NeuMotion.pulseCurve,
-        width: 8,
-        height: 8,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: widget.running
-              ? neu.healthy
-              : neu.textSecondary.withValues(alpha: 0.4),
-          boxShadow: widget.running
-              ? <BoxShadow>[
-                  BoxShadow(
-                    color: neu.healthy.withValues(alpha: glowAlpha),
-                    blurRadius: 10,
-                    spreadRadius: 2,
-                  ),
-                ]
-              : null,
-        ),
-      ),
-    );
-  }
-}
-
+// 移动端底部导航栏：保留用户确认的 5 项入口（总览/设备/备份/存储/传输），
+// 使用与桌面侧栏一致的成套线性 SVG 搭配中文标签，强化位置识别并保持单手 48px 触控命中。
 class _MobileNavBar extends StatelessWidget {
   const _MobileNavBar({
     required this.destinations,
@@ -1102,7 +1179,7 @@ class _MobileNavBar extends StatelessWidget {
         filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
         child: Container(
           decoration: BoxDecoration(
-            color: neu.surface.withValues(alpha: neu.isDark ? 0.84 : 0.88),
+            color: neu.surface.withValues(alpha: neu.isDark ? 0.88 : 0.92),
             border: Border(
               top: BorderSide(color: neu.hairlineBorder, width: 1),
             ),
@@ -1110,73 +1187,124 @@ class _MobileNavBar extends StatelessWidget {
           child: SafeArea(
             top: false,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
               child: Row(
                 children: <Widget>[
                   for (final item in destinations)
                     Expanded(
-                      child: RepaintBoundary(
-                        child: Semantics(
-                          button: true,
-                          selected: item.tab == selectedTab,
-                          label: item.label,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () => onSelected(item.tab),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 4),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: <Widget>[
-                                  AnimatedContainer(
-                                    duration: NeuMotion.resolveState(context),
-                                    curve: NeuMotion.resolveStateCurve(context),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 16,
-                                      vertical: 5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: item.tab == selectedTab
-                                          ? neu.accentSoft
-                                          : Colors.transparent,
-                                      borderRadius: const BorderRadius.all(
-                                        Radius.circular(NeuRadius.pill),
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      item.tab == selectedTab
-                                          ? item.selectedIcon
-                                          : item.icon,
-                                      size: 22,
-                                      color: item.tab == selectedTab
-                                          ? neu.accent
-                                          : neu.textSecondary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    item.label,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: item.tab == selectedTab
-                                          ? FontWeight.w700
-                                          : FontWeight.w500,
-                                      color: item.tab == selectedTab
-                                          ? neu.accent
-                                          : neu.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
+                      child: _MobileNavTab(
+                        item: item,
+                        selected: item.tab == selectedTab,
+                        onTap: () => onSelected(item.tab),
                       ),
                     ),
                 ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MobileNavTab extends StatefulWidget {
+  const _MobileNavTab({
+    required this.item,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final _NavItem item;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_MobileNavTab> createState() => _MobileNavTabState();
+}
+
+class _MobileNavTabState extends State<_MobileNavTab> {
+  bool _focused = false;
+
+  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+        event.logicalKey == LogicalKeyboardKey.space) {
+      widget.onTap();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final neu = NeuTheme.of(context);
+    return RepaintBoundary(
+      child: Semantics(
+        button: true,
+        selected: widget.selected,
+        label: widget.item.label,
+        child: Focus(
+          onKeyEvent: _handleKey,
+          onFocusChange: (focused) => setState(() => _focused = focused),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onTap,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 50),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: const BorderRadius.all(Radius.circular(12)),
+                    border: Border.all(
+                      color: _focused ? neu.accent : Colors.transparent,
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      AnimatedContainer(
+                        duration: NeuMotion.resolveState(context),
+                        padding: const EdgeInsets.symmetric(
+                          vertical: 5,
+                          horizontal: 14,
+                        ),
+                        decoration: BoxDecoration(
+                          color: widget.selected
+                              ? neu.accent
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: AppSvgIcon(
+                          widget.item.glyph,
+                          size: 18,
+                          active: widget.selected,
+                          color: widget.selected
+                              ? neu.onAccent
+                              : neu.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        widget.item.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 15 / 11.5,
+                          // 选中与未选中保持同字重（w500），避免切换底部导航时文字宽度微抖。
+                          fontWeight: FontWeight.w500,
+                          color: widget.selected
+                              ? neu.textPrimary
+                              : neu.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),

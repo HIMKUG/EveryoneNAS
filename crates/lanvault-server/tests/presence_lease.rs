@@ -8,8 +8,7 @@ use lanvault_server::web::{PEER_PRESENCE_LEASE_SECS, PendingPairRequestDto};
 #[test]
 fn presence_lease_window_is_strictly_shorter_than_never() {
     // 租约必须有界：否则一次握手会把设备永久标记为在线。
-    assert!(PEER_PRESENCE_LEASE_SECS > 0);
-    assert!(PEER_PRESENCE_LEASE_SECS <= 120);
+    const { assert!(PEER_PRESENCE_LEASE_SECS > 0 && PEER_PRESENCE_LEASE_SECS <= 120) };
 }
 
 #[test]

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,">
+<title>EveryoneNAS · 电视</title><link rel="stylesheet" href="/tv.css"><script defer src="/tv.js"></script></head>
+<body>
+<header><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect x="3" y="6" width="34" height="28" rx="7"/><path d="M20 6v28M11 13v8m18-8v8M11 27v.1M29 27v.1"/></svg>EveryoneNAS<small>TV</small></div>
+<span id="link" role="status">连接中</span><time id="clock"></time></header>
+<main id="join"><section><span class="eyebrow">设备配对</span><h1>在大屏上继续看</h1><p id="guide">请在电脑或手机的「电视与投屏」里核对以下号码，允许这台设备连接。</p><output id="code">··· ···</output>
+<p id="hint">无需输入密码，确认后自动打开。</p><button hidden id="retry">重新连接</button></section><div class="rings" aria-hidden="true"><i></i><i></i><i></i><b>▶</b></div></main>
+<main hidden id="home">
+<nav><button data-mode="all" class="active">全部</button><button data-mode="watch">继续观看</button><button data-mode="video">视频</button><button data-mode="music">音乐</button><button id="leave">断开</button></nav>
+<section id="hero"><img alt="" id="cover"><div class="heroText"><span class="eyebrow" id="context"></span><h1 id="title"></h1><p id="detail"></p><button id="play">▶ 播放</button></div></section>
+<div class="heading"><h2 id="heading">媒体库</h2><span id="count"></span></div>
+<div id="grid"></div><footer>方向键选择　·　确定播放　·　返回退出播放</footer></main>
+<section id="theater" hidden>
+<video id="screen" playsinline controls preload="metadata"></video>
+<div id="hud"><button id="back">‹ 返回</button><strong id="now"></strong>
+<select aria-label="画质" id="quality"></select><select aria-label="音轨" id="audio"></select><select aria-label="字幕" id="subs"></select>
+<select aria-label="倍速" id="speed"><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select>
+<button id="cast">投屏</button><button id="full">全屏</button><button id="next">下一项</button>
+</div><p id="message" role="alert" hidden></p></section>
+</body></html>

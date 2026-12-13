@@ -2,36 +2,35 @@
 //!
 //! 职责：
 //! - `enqueue_text_message` / `enqueue_file_message`：立即冻结目标集合并持久化至 SQLite
-//!   （文件先校验 `<= MAX_TEMP_FILE_BYTES`、计算 BLAKE3 并拷贝至暂存目录），返回 `MessageOutboxRecord`；
+//!   （文件流式暂存，超出剪贴板限制时走分片传输），返回 `MessageOutboxRecord`；
 //! - `retry_failed_outbox_message`：仅重置失败目标为待重试，已成功目标绝不重复发送；
 //! - `dispatch_pending_outbox`：基于 `tokio::sync::Semaphore` 的有界并发后台投递，
-//!   指数退避 `[2, 5, 15, 30]`s（最多 3 次瞬态重试，401/403/404/413 立即永久失败），
-//!   上传前校验暂存文件 BLAKE3，兼容 v1 服务端返回 `unknown_legacy`。
+//!   断网保留待发，遇到会话过期时由宿主续签，兼容 v1 服务端返回 `unknown_legacy`。
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use lanvault_core::{
-    blake3_hash, blake3_hash_reader, Database, MessageOutboxRecord, MessageOutboxTargetRecord,
-    SymmetricKey,
+    blake3_hash, Blake3Hasher, Database, MessageOutboxRecord, MessageOutboxTargetRecord,
+    SymmetricKey, MAX_TRANSFER_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::clipboard::{ClipboardClient, MAX_TEMP_FILE_BYTES};
+use crate::clipboard::{ClipboardClient, ResumableFileTransferClient, MAX_TEMP_FILE_BYTES};
 use crate::error::ClientError;
 
-/// 默认指数退避序列（秒）。
-pub const OUTBOX_BACKOFF_SECS: [i64; 4] = [2, 5, 15, 30];
+/// Retry short interruptions promptly; a sleeping device should not cause busy polling.
+pub const OUTBOX_BACKOFF_SECS: [i64; 6] = [2, 5, 15, 30, 60, 120];
 
 /// 默认最大瞬态重试次数。
-pub const OUTBOX_MAX_TRANSIENT_RETRIES: i64 = 3;
+pub const OUTBOX_MAX_TRANSIENT_RETRIES: i64 = 36;
 
 /// 入队时冻结的目标设备快照。
 #[derive(Clone)]
@@ -118,8 +117,7 @@ pub fn enqueue_text_message(
     Ok(record)
 }
 
-/// 将文件消息暂存至 `staging_dir`（校验 `<= MAX_TEMP_FILE_BYTES` 并核对 BLAKE3），
-/// 然后原子写入发件箱，确保后续重试安全且源内容可验证。
+/// Freeze bytes and digest together. The database never references an unfinished copy.
 pub fn enqueue_file_message(
     db: &Database,
     staging_dir: &Path,
@@ -148,11 +146,11 @@ pub fn enqueue_file_message(
             reason: "outbox file must be a regular file".to_string(),
         });
     }
-    if meta.len() > MAX_TEMP_FILE_BYTES {
+    if meta.len() > MAX_TRANSFER_FILE_BYTES {
         return Err(ClientError::InvalidInput(format!(
             "outbox file exceeds limit ({} > {} bytes)",
             meta.len(),
-            MAX_TEMP_FILE_BYTES
+            MAX_TRANSFER_FILE_BYTES
         )));
     }
 
@@ -165,31 +163,37 @@ pub fn enqueue_file_message(
         .to_string_lossy()
         .into_owned();
 
-    let source_hash = {
-        let f = File::open(file_path)?;
-        let mut reader = BufReader::with_capacity(256 * 1024, f);
-        blake3_hash_reader(&mut reader)?
-    };
-    let hash_hex = hex::encode(source_hash);
-
     let client_msg_id = Uuid::new_v4().to_string();
     fs::create_dir_all(staging_dir)?;
-    let staged_name = format!("{client_msg_id}_{}", sanitize_stage_filename(&filename));
-    let staged_path = staging_dir.join(staged_name);
-    fs::copy(file_path, &staged_path)?;
-
-    let staged_hash = {
-        let f = File::open(&staged_path)?;
-        let mut reader = BufReader::with_capacity(256 * 1024, f);
-        blake3_hash_reader(&mut reader)?
+    let staged_path = staging_dir.join(format!("{client_msg_id}.payload"));
+    let mut source = File::open(file_path)?;
+    let mut staged = File::create_new(&staged_path)?;
+    let result = (|| -> Result<_, ClientError> {
+        let mut hash = Blake3Hasher::new();
+        let mut buf = vec![0; 256 * 1024];
+        let mut remaining = meta.len();
+        while remaining != 0 {
+            let len = remaining.min(buf.len() as u64) as usize;
+            source.read_exact(&mut buf[..len])?;
+            hash.update(&buf[..len]);
+            staged.write_all(&buf[..len])?;
+            remaining -= len as u64;
+        }
+        let after = source.metadata()?;
+        if after.len() != meta.len() || after.modified().ok() != meta.modified().ok() {
+            return Err(ClientError::InvalidInput("source file changed while staging".into()));
+        }
+        staged.sync_all()?;
+        Ok(hash.finalize().to_hex().to_string())
+    })();
+    drop(staged);
+    let hash_hex = match result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&staged_path);
+            return Err(error);
+        }
     };
-    if staged_hash != source_hash {
-        let _ = fs::remove_file(&staged_path);
-        return Err(ClientError::InvalidInput(format!(
-            "source file `{}` changed while staging for outbox",
-            file_path.display()
-        )));
-    }
 
     let now = unix_now_secs();
     let mut record = MessageOutboxRecord {
@@ -207,9 +211,15 @@ pub fn enqueue_file_message(
         updated_at: now,
     };
 
-    let target_records = build_target_records(&client_msg_id, targets, now);
-    let seq = db.enqueue_outbox_message(&record, &target_records)?;
-    record.local_seq = seq;
+    let mut target_records = build_target_records(&client_msg_id, targets, now);
+    if meta.len() > MAX_TEMP_FILE_BYTES {
+        for target in &mut target_records {
+            target.channel = "transfer".into();
+        }
+    }
+    record.local_seq = db.enqueue_outbox_message(&record, &target_records).inspect_err(|_| {
+        let _ = fs::remove_file(&staged_path);
+    })?;
     Ok(record)
 }
 
@@ -276,26 +286,63 @@ where
         crate::transport::PeerFingerprint,
     )>,
 {
-    let now = unix_now_secs();
-    let pending_targets = db.list_pending_outbox_targets(now, config.batch_limit)?;
+    dispatch_outbox_channel(
+        db,
+        None,
+        |id, expired| {
+            std::future::ready(Ok(if expired.is_none() {
+                resolve_session(&id)
+            } else {
+                None
+            }))
+        },
+        max_concurrency,
+        config,
+    )
+    .await
+}
+
+pub type OutboxSession = (
+    String,
+    String,
+    SymmetricKey,
+    crate::transport::PeerFingerprint,
+);
+
+/// The host can refresh a rejected session once. A rejected renewal leaves
+/// authorization errors terminal; a network failure keeps the original target queued.
+pub async fn dispatch_outbox_channel<F, Fut>(
+    db: &Database,
+    channel: Option<&str>,
+    resolve_session: F,
+    max_concurrency: usize,
+    config: &OutboxDispatchConfig,
+) -> Result<OutboxDispatchReport, ClientError>
+where
+    F: Fn(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<OutboxSession>, String>>,
+{
+    let pending_targets =
+        db.list_due_outbox_channel(unix_now_secs(), config.batch_limit, channel)?;
     if pending_targets.is_empty() {
         return Ok(OutboxDispatchReport::default());
     }
 
-    let messages: HashMap<String, MessageOutboxRecord> = db
-        .list_outbox_messages(None, 10_000)?
-        .into_iter()
-        .map(|m| (m.client_msg_id.clone(), m))
-        .collect();
+    // Pending retries can be older than the visible history window. Fetch only
+    // this batch's indexed message IDs and share payloads between recipients.
+    let mut messages = HashMap::new();
 
     let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
     let mut inflight = FuturesUnordered::new();
 
     for target in pending_targets {
-        let Some(msg) = messages.get(&target.client_msg_id).cloned() else {
-            continue;
+        let msg = match messages.entry(target.client_msg_id.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                Arc::clone(entry.insert(Arc::new(db.get_outbox_message(&target.client_msg_id)?)))
+            }
         };
-        let resolved = resolve_session(&target.target_device_id);
+        let resolve = &resolve_session;
         let sem_clone = Arc::clone(&sem);
 
         inflight.push(async move {
@@ -303,7 +350,29 @@ where
                 .acquire_owned()
                 .await
                 .expect("outbox semaphore open");
-            let outcome = deliver_single_target(&msg, &target, resolved).await;
+            let mut expired = None;
+            let outcome = loop {
+                let session = match resolve(target.target_device_id.clone(), expired.clone()).await {
+                    Ok(None) if expired.is_some() => break DispatchOutcome::PermanentError {
+                        error_code: "http_401".into(),
+                        error_message: "设备授权失效，请检查配对状态".into(),
+                    },
+                    Ok(session) => session,
+                    Err(error_message) => break DispatchOutcome::TransientError {
+                        error_code: "session_refresh".into(), error_message,
+                    },
+                };
+                let cookie = session.as_ref().map(|s| s.1.clone());
+                let outcome = deliver_single_target(&msg, &target, session).await;
+                if expired.is_none()
+                    && matches!(&outcome, DispatchOutcome::PermanentError { error_code, .. } if error_code == "http_401")
+                    && cookie.is_some()
+                {
+                    expired = cookie;
+                    continue;
+                }
+                break outcome;
+            };
             (target, outcome)
         });
     }
@@ -311,10 +380,10 @@ where
     let mut report = OutboxDispatchReport::default();
     while let Some((target, outcome)) = inflight.next().await {
         report.attempted += 1;
-        let next_attempt = target.attempt_count + 1;
+        let next_attempt = target.attempt_count.saturating_add(1);
         match outcome {
             DispatchOutcome::Sent => {
-                db.update_outbox_target_status(
+                let overall = db.update_outbox_target_status(
                     &target.client_msg_id,
                     &target.target_device_id,
                     "sent",
@@ -323,6 +392,17 @@ where
                     next_attempt,
                     None,
                 )?;
+                // Keep the immutable payload while any recipient still needs it.
+                if overall == "sent" {
+                    if let Some(path) = messages[&target.client_msg_id].file_path.as_deref() {
+                        let expected_name = format!("{}.payload", target.client_msg_id);
+                        if Path::new(path).file_name() == Some(expected_name.as_ref()) {
+                            if let Err(err) = tokio::fs::remove_file(path).await {
+                                tracing::warn!(error = %err, "could not release sent outbox payload");
+                            }
+                        }
+                    }
+                }
                 report.sent += 1;
             }
             DispatchOutcome::UnknownLegacy => {
@@ -413,6 +493,22 @@ async fn deliver_single_target(
     } else {
         Some(session_cookie)
     };
+    if msg.kind == "file" && msg.size_bytes > MAX_TEMP_FILE_BYTES {
+        let Some(path) = msg.file_path.as_deref() else {
+            return DispatchOutcome::PermanentError {
+                error_code: "missing_staged_file".into(),
+                error_message: "file outbox message has no staged file_path".into(),
+            };
+        };
+        let result = match ResumableFileTransferClient::new(endpoint_base_url, cookie_opt, pin) {
+            Ok(client) => client.send_staged(Path::new(path), msg).await,
+            Err(err) => Err(err),
+        };
+        return match result {
+            Ok(()) => DispatchOutcome::Sent,
+            Err(err) => classify_send_error(err),
+        };
+    }
     let client = match ClipboardClient::new(endpoint_base_url, cookie_opt, channel_key, pin) {
         Ok(c) => c,
         Err(err) => {
@@ -484,34 +580,76 @@ async fn deliver_single_target(
     };
 
     match send_res {
-        Ok(resp) => {
-            if resp.client_msg_id.is_empty() {
-                DispatchOutcome::UnknownLegacy
-            } else {
-                DispatchOutcome::Sent
-            }
-        }
-        Err(ClientError::RemoteStatus { status, url }) if is_permanent_http_status(status) => {
+        Ok(resp) => classify_receipt(&msg.client_msg_id, &target.target_device_id, resp),
+        Err(err) => classify_send_error(err),
+    }
+}
+
+fn classify_send_error(err: ClientError) -> DispatchOutcome {
+    match err {
+        ClientError::RemoteStatus { status, url } if is_permanent_http_status(status) => {
             DispatchOutcome::PermanentError {
                 error_code: format!("http_{status}"),
                 error_message: format!("remote `{url}` rejected message with HTTP {status}"),
             }
         }
-        Err(ClientError::RemoteRejected { status, body }) if is_permanent_http_status(status) => {
+        ClientError::RemoteRejected { status, body } if is_permanent_http_status(status) => {
             DispatchOutcome::PermanentError {
                 error_code: format!("http_{status}"),
                 error_message: body,
             }
         }
-        Err(err) => DispatchOutcome::TransientError {
+        ClientError::InvalidInput(_) | ClientError::Io(_) | ClientError::Crypto(_) => {
+            DispatchOutcome::PermanentError {
+                error_code: "local_payload".into(),
+                error_message: err.to_string(),
+            }
+        }
+        err => DispatchOutcome::TransientError {
             error_code: "transport_error".to_string(),
             error_message: err.to_string(),
         },
     }
 }
 
+fn classify_receipt(
+    message_id: &str,
+    device_id: &str,
+    receipt: lanvault_core::MessageSendResponseV2,
+) -> DispatchOutcome {
+    if receipt.client_msg_id.is_empty() {
+        return DispatchOutcome::UnknownLegacy;
+    }
+    let invalid = || DispatchOutcome::PermanentError {
+        error_code: "invalid_receipt".into(),
+        error_message: "receipt does not confirm this message and recipient".into(),
+    };
+    if receipt.client_msg_id != message_id {
+        return invalid();
+    }
+    let Some(ack) = receipt
+        .targets
+        .into_iter()
+        .find(|t| t.target_device_id == device_id)
+    else {
+        return invalid();
+    };
+    match ack.status.as_str() {
+        "delivered" if receipt.delivered_to > 0 => DispatchOutcome::Sent,
+        "offline" => DispatchOutcome::TransientError {
+            error_code: ack.error_code.unwrap_or_else(|| "peer_offline".into()),
+            error_message: ack.error_message.unwrap_or_else(|| "target offline".into()),
+        },
+        "failed" | "revoked" => DispatchOutcome::PermanentError {
+            error_code: ack.error_code.unwrap_or_else(|| "delivery_failed".into()),
+            error_message: ack.error_message.unwrap_or(ack.status),
+        },
+        _ => invalid(),
+    }
+}
+
 fn is_permanent_http_status(status: u16) -> bool {
-    matches!(status, 401 | 403 | 404 | 413)
+    matches!(status, 400 | 401 | 403 | 404 | 413 | 422 | 507)
 }
 
 fn build_target_records(
@@ -540,21 +678,51 @@ fn build_target_records(
     records
 }
 
-fn sanitize_stage_filename(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_requires_matching_successful_target_ack() {
+        let receipt = |id: &str, target: &str, status: &str| lanvault_core::MessageSendResponseV2 {
+            client_msg_id: id.to_string(),
+            delivered_to: usize::from(status == "delivered"),
+            accepted_to: usize::from(status == "delivered"),
+            server_ack_at: 1,
+            targets: vec![lanvault_core::MessageTargetAck {
+                target_device_id: target.to_string(),
+                status: status.to_string(),
+                error_code: None,
+                error_message: None,
+            }],
+        };
+        let check = |reply| classify_receipt("m", "peer", reply);
+        assert!(matches!(
+            check(receipt("m", "peer", "delivered")),
+            DispatchOutcome::Sent
+        ));
+        assert!(matches!(
+            check(receipt("m", "peer", "offline")),
+            DispatchOutcome::TransientError { .. }
+        ));
+        assert!(matches!(
+            check(receipt("", "peer", "delivered")),
+            DispatchOutcome::UnknownLegacy
+        ));
+        for bad in [
+            receipt("m", "peer", "revoked"),
+            receipt("m", "peer", "failed"),
+            receipt("m", "other", "delivered"),
+            receipt("wrong", "peer", "delivered"),
+        ] {
+            assert!(matches!(check(bad), DispatchOutcome::PermanentError { .. }));
+        }
+    }
 }

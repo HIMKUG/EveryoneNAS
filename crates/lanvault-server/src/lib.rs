@@ -57,6 +57,7 @@ pub enum ServerExitReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// An explicit IP, or "dual" to listen on both IPv4 and IPv6 on the same port.
     pub bind_addr: String,
     pub port: u16,
     pub vault_root: PathBuf,
@@ -129,6 +130,30 @@ impl ServerConfig {
         }
         Ok(cfg)
     }
+}
+
+async fn bind_server(addr: &str, port: u16) -> Result<TcpListener> {
+    if addr != "dual" {
+        let ip: IpAddr = addr.parse().map_err(|_| {
+            LanVaultError::InvalidInput(format!("invalid bind_addr: {addr}"))
+        })?;
+        return Ok(TcpListener::bind(SocketAddr::new(ip, port)).await?);
+    }
+
+    // Windows defaults to IPv6-only. Set this before bind so that both address
+    // families share one kernel-selected port even when port == 0.
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_only_v6(false)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from(([0u16; 8], port)).into())?;
+    socket.listen(1024)?;
+    Ok(TcpListener::from_std(socket.into())?)
 }
 
 /// Initializes SQLite WAL, default vault, mDNS responder, and serves the Axum HTTP/WS server
@@ -274,31 +299,35 @@ pub async fn serve_with_shutdown_and_state(
         )?
     });
 
-    let bind_ip: IpAddr = config.bind_addr.parse().map_err(|_| {
-        LanVaultError::InvalidInput(format!("invalid bind_addr: {}", config.bind_addr))
-    })?;
-    let tcp = TcpListener::bind(SocketAddr::from((bind_ip, config.port))).await?;
+    let tcp = bind_server(&config.bind_addr, config.port).await?;
     let local_addr = tcp.local_addr()?;
-    let lan_ip = detect_lan_ipv4();
-    let listener = tls::LanListener::new(tcp, &identity, IpAddr::V4(lan_ip))?;
+    let lan_ip = if local_addr.ip().is_unspecified() {
+        IpAddr::V4(detect_lan_ipv4())
+    } else {
+        local_addr.ip()
+    };
+    let mut listener = tls::LanListener::new(tcp, &identity, lan_ip)?;
+    listener.relay = lanvault_relay::Registrations::from_env()?;
     let lan_ip = lan_ip.to_string();
 
-    let mdns_handle = match MdnsRegistrar::register(DiscoveryAnnouncement {
+    let announcement = DiscoveryAnnouncement {
         id: device_id.clone(),
         os: current_os_name().to_string(),
         name: config.device_name.clone(),
         fp: identity.fingerprint_hex(),
         port: local_addr.port(),
-    }) {
-        Ok(reg) => Some(reg),
-        Err(e) => {
-            warn!("mDNS registration unavailable, continuing with HTTPS/UDP: {e}");
-            None
-        }
+    };
+    let mdns_handle = if local_addr.ip().to_canonical().is_loopback() {
+        None
+    } else {
+        MdnsRegistrar::register_bound(announcement, local_addr.ip(), config.bind_addr == "dual")
+            .inspect_err(|e| warn!("mDNS registration unavailable, continuing with HTTPS: {e}"))
+            .ok()
     };
 
     let restart_notify = Arc::new(Notify::new());
     let state = Arc::new(AppState {
+        desktop: web::desktop::Desktop::default(),
         device_id,
         identity: Arc::clone(&identity),
         clipboard_key,

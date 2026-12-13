@@ -19,7 +19,10 @@ class WindowChrome {
   static VoidCallback? _onSystemThemeChanged;
 
   /// 当前平台是否为支持自绘标题栏的 Windows 桌面端。
-  static bool get isSupported => !kIsWeb && Platform.isWindows;
+  static bool get isSupported =>
+      !kIsWeb &&
+      Platform.isWindows &&
+      defaultTargetPlatform == TargetPlatform.windows;
 
   static void attach({
     ValueChanged<bool>? onMaximizedChanged,

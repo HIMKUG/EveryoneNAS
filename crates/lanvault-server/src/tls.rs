@@ -26,6 +26,18 @@ type Connection = (Box<dyn ConnectionIo>, LanConnectionInfo);
 pub(crate) struct LanConnectionInfo {
     pub(crate) addr: SocketAddr,
     pub(crate) secure: bool,
+    relayed: bool,
+}
+
+impl LanConnectionInfo {
+    // The WAN entry points are for peers. Keep the existing management
+    // surface on loopback and direct private networks only.
+    pub(crate) fn permits_admin(self) -> bool {
+        !self.relayed && match self.addr.ip().to_canonical() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        }
+    }
 }
 
 impl Connected<IncomingStream<'_, LanListener>> for LanConnectionInfo {
@@ -37,6 +49,7 @@ impl Connected<IncomingStream<'_, LanListener>> for LanConnectionInfo {
 pub(crate) struct LanListener {
     tcp: TcpListener,
     tls: TlsAcceptor,
+    pub(crate) relay: Option<lanvault_relay::Registrations>,
     pending: JoinSet<Option<Connection>>,
 }
 
@@ -67,7 +80,7 @@ impl LanListener {
                 PrivatePkcs8KeyDer::from(signer.serialize_der()).into(),
             ))
             .map_err(|error| LanVaultError::Crypto(error.to_string()))?;
-        Ok(Self { tcp, tls: TlsAcceptor::from(Arc::new(config)), pending: JoinSet::new() })
+        Ok(Self { tcp, tls: TlsAcceptor::from(Arc::new(config)), relay: None, pending: JoinSet::new() })
     }
 }
 
@@ -82,6 +95,18 @@ impl Listener for LanListener {
                     if let Some(Ok(Some(connection))) = result {
                         return connection;
                     }
+                }
+                Some((stream, addr)) = async {
+                    self.relay.as_mut()?.accept().await
+                }, if self.relay.is_some() && self.pending.len() < MAX_PENDING_HANDSHAKES => {
+                    // A relay never gains loopback HTTP privileges, even when it
+                    // forwards a connection from its own machine.
+                    let tls = self.tls.clone();
+                    self.pending.spawn(async move {
+                        let io = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(stream))
+                            .await.ok()?.ok()?;
+                        Some((Box::new(io) as Box<dyn ConnectionIo>, LanConnectionInfo { addr, secure: true, relayed: true }))
+                    });
                 }
                 result = self.tcp.accept(), if self.pending.len() < MAX_PENDING_HANDSHAKES => {
                     match result {
@@ -103,22 +128,41 @@ impl Listener for LanListener {
     }
 
     fn local_addr(&self) -> io::Result<LanConnectionInfo> {
-        self.tcp.local_addr().map(|addr| LanConnectionInfo { addr, secure: true })
+        self.tcp.local_addr().map(|addr| LanConnectionInfo { addr, secure: true, relayed: false })
     }
 }
 
 async fn negotiate(stream: TcpStream, addr: SocketAddr, tls: TlsAcceptor) -> io::Result<Connection> {
+    // Keep peer records and IP rate limits identical on IPv4 and dual-stack sockets.
+    let addr = match addr {
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
+            SocketAddr::new(addr.ip().to_canonical(), addr.port())
+        }
+        _ => addr,
+    };
     if addr.ip().to_canonical().is_loopback() {
         let mut first = [0];
         if stream.peek(&mut first).await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        if first[0] == 0 {
+            // The local PeerLink helper carries *remote* device traffic.
+            // Never let its TCP source grant loopback HTTP or admin privileges.
+            let mut stream = stream;
+            let mut marker = [0; 7];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut marker).await?;
+            if &marker != b"\0ENP2P1" {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let channel = tls.accept(stream).await?;
+            return Ok((Box::new(channel), LanConnectionInfo { addr, secure: true, relayed: true }));
+        }
         if first[0] != 0x16 {
-            return Ok((Box::new(stream), LanConnectionInfo { addr, secure: false }));
+            return Ok((Box::new(stream), LanConnectionInfo { addr, secure: false, relayed: false }));
         }
     }
     tls.accept(stream).await.map(|stream| {
-        (Box::new(stream) as Box<dyn ConnectionIo>, LanConnectionInfo { addr, secure: true })
+        (Box::new(stream) as Box<dyn ConnectionIo>, LanConnectionInfo { addr, secure: true, relayed: false })
     })
 }
 
@@ -129,6 +173,59 @@ mod tests {
     use axum::{routing::get, Router};
     use lanvault_client::transport::{peer_http_builder, PeerFingerprint};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn management_access_is_local_and_never_relayed() {
+        for (host, allowed) in [
+            ("[::1]:1", true),
+            ("[::ffff:192.168.1.10]:1", true),
+            ("[fd00::123]:1", true),
+            ("[2001:db8::123]:1", false),
+            ("192.0.2.3:1", false),
+        ] {
+            let info = LanConnectionInfo { addr: host.parse().unwrap(), secure: true, relayed: false };
+            assert_eq!(info.permits_admin(), allowed);
+            assert!(!LanConnectionInfo { relayed: true, ..info }.permits_admin());
+        }
+    }
+
+    #[tokio::test]
+    async fn relayed_tls_preserves_pinning_and_rejects_loopback_http() {
+        let bind = || TcpListener::bind("127.0.0.1:0");
+        let control = bind().await.unwrap();
+        let public = bind().await.unwrap();
+        let registration = control.local_addr().unwrap();
+        let endpoint = public.local_addr().unwrap();
+        let key = rand::random();
+        let relay = tokio::spawn(lanvault_relay::serve(control, public, key));
+        let identity = DeviceIdentity::generate();
+        let tcp = bind().await.unwrap();
+        let mut listener = LanListener::new(tcp, &identity, endpoint.ip()).unwrap();
+        listener.relay = Some(lanvault_relay::Registrations::connect(registration.to_string(), key));
+        let app = Router::new().route("/echo", axum::routing::post(|body: axum::body::Bytes| async move { body }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<LanConnectionInfo>()).await.unwrap();
+        });
+        let url = format!("https://{endpoint}/echo");
+        let pin = identity.fingerprint_hex().parse().unwrap();
+        let client = peer_http_builder(pin).unwrap().timeout(Duration::from_secs(10)).build().unwrap();
+        let data = vec![0xa5; 1024 * 1024 + 17];
+        let reply = client.post(&url).body(data.clone()).send().await.unwrap();
+        assert_eq!(reply.bytes().await.unwrap().as_ref(), data);
+        let other = PeerFingerprint::from_public_key(&DeviceIdentity::generate().public_key_bytes());
+        let wrong = peer_http_builder(other).unwrap().build().unwrap();
+        assert!(wrong.post(&url).send().await.is_err());
+        let mut plain = TcpStream::connect(endpoint).await.unwrap();
+        plain.write_all(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut buf = [0; 128];
+        let result = tokio::time::timeout(Duration::from_secs(6), plain.read(&mut buf)).await.unwrap();
+        if let Ok(n) = result {
+            // rustls may emit a TLS Alert record before closing the stream.
+            assert!(n == 0 || buf[0] == 0x15, "unexpected response: {:?}", &buf[..n]);
+        }
+        server.abort();
+        relay.abort();
+    }
 
     #[tokio::test]
     async fn lan_https_verifies_device_identity_and_supports_wss() {
@@ -174,6 +271,32 @@ mod tests {
         let mut response = String::new();
         local.read_to_string(&mut response).await.expect("loopback response");
         assert!(response.ends_with("loopback"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_shares_one_port_and_verifies_both_families() {
+        let tcp = crate::bind_server("dual", 0).await.expect("bind dual stack");
+        let port = tcp.local_addr().unwrap().port();
+        let identity = DeviceIdentity::generate();
+        let pin = identity.fingerprint_hex().parse().unwrap();
+        let listener = LanListener::new(tcp, &identity, "::1".parse().unwrap()).unwrap();
+        let app = Router::new().route(
+            "/",
+            get(|axum::extract::ConnectInfo(info): axum::extract::ConnectInfo<LanConnectionInfo>| async move {
+                assert!(info.secure);
+                info.addr.ip().to_string()
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<LanConnectionInfo>())
+                .await.unwrap();
+        });
+        let client = peer_http_builder(pin).unwrap().build().unwrap();
+        for (host, expected_ip) in [("[::1]", "::1"), ("127.0.0.1", "127.0.0.1")] {
+            let response = client.get(format!("https://{host}:{port}/")).send().await.unwrap();
+            assert_eq!(response.text().await.unwrap(), expected_ip);
+        }
         server.abort();
     }
 

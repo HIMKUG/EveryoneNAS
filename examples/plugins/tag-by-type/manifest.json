@@ -1,0 +1,7 @@
+{
+  "api": 1,
+  "id": "example.tag-by-type",
+  "name": "按文件类型建议标签",
+  "version": "1.0.0",
+  "permissions": ["catalog.read", "tags.propose"]
+}

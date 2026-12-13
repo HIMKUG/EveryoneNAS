@@ -765,21 +765,61 @@ pub async fn trigger_group_rule_sync(rule_id: String) -> Result<GroupRuleSyncOut
         );
     }
 
-    {
-        let mut in_flight = state.sync_inflight.lock().await;
-        if !in_flight.insert(rid.clone()) {
-            bail!("group sync rule `{rid}` is already running");
+    let _running = state.begin_sync(&rid)?;
+    trigger_group_rule_sync_inner(&state, &rid, false).await
+}
+
+/// Retry only unfinished recipients of an explicitly triggered backup. A
+/// reconnect must not apply a mirror or replay an already successful target.
+pub(crate) async fn retry_pending_groups(state: &Arc<crate::api::FfiRuntimeState>) -> Result<()> {
+    for rule in state.client_db.list_group_sync_rules(None)? {
+        if !rule.enabled
+            || rule.needs_binding_confirm
+            || rule.mode != SyncRuleMode::DiffBackup
+            || rule.source_device_id != state.client_device_id
+        {
+            continue;
+        }
+        let bindings = state.client_db.list_rule_target_bindings(&rule.rule_id)?;
+        let peers: Vec<_> = {
+            let sessions = state.peer_sessions.read().await;
+            bindings
+                .iter()
+                .filter(|b| {
+                    b.enabled
+                        && b.revoked_at.is_none()
+                        && !b.needs_binding_confirm
+                        && b.status == "offline_pending"
+                })
+                .filter_map(|b| sessions.get(&b.target_device_id).cloned())
+                .collect()
+        };
+        // Avoid a full content-hash scan of a large source when the only
+        // unfinished recipients are still disconnected.
+        let mut ready = false;
+        for peer in peers {
+            if crate::api::routes::reachable(&peer, &peer.endpoint_base_url).await {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            continue;
+        }
+        let Ok(_running) = state.begin_sync(&rule.rule_id) else {
+            continue;
+        };
+        if let Err(err) = trigger_group_rule_sync_inner(state, &rule.rule_id, true).await {
+            warn!("retry pending device-group backup: {err}");
         }
     }
-
-    let result = trigger_group_rule_sync_inner(&state, &rid).await;
-    state.sync_inflight.lock().await.remove(&rid);
-    result
+    Ok(())
 }
 
 async fn trigger_group_rule_sync_inner(
     state: &Arc<crate::api::FfiRuntimeState>,
     rule_id: &str,
+    retry_only: bool,
 ) -> Result<GroupRuleSyncOutcome> {
     let rule = state
         .client_db
@@ -787,6 +827,9 @@ async fn trigger_group_rule_sync_inner(
         .filter(|r| r.enabled)
         .ok_or_else(|| anyhow!("group sync rule `{rule_id}` not found or disabled"))?;
 
+    if rule.needs_binding_confirm || rule.source_device_id != state.client_device_id {
+        bail!("请在源设备确认同步规则");
+    }
     let source_root = PathBuf::from(&rule.source_root);
     let generation = tokio::task::spawn_blocking(move || scan_source_generation(&source_root, &[]))
         .await
@@ -796,7 +839,7 @@ async fn trigger_group_rule_sync_inner(
         .client_db
         .list_rule_target_bindings(rule_id)?
         .into_iter()
-        .filter(|b| b.enabled)
+        .filter(|b| b.enabled && (!retry_only || b.status == "offline_pending"))
         .collect();
 
     let policy = state.policy.read().await.clone();
@@ -907,6 +950,26 @@ async fn trigger_group_rule_sync_inner(
             .context("execute_mirror_sync worker panicked")?;
 
             match mirror_res {
+                Ok(report) if !report.conflict_blocked.is_empty() => {
+                    let msg = format!(
+                        "镜像已暂停，请核对 {} 个冲突文件（含 {}）",
+                        report.conflict_blocked.len(),
+                        report.conflict_blocked[0]
+                    );
+                    state.client_db.update_binding_status(
+                        &binding.binding_id,
+                        "blocked",
+                        Some(&msg),
+                    )?;
+                    outcomes.push(BindingSyncOutcome {
+                        binding_id: binding.binding_id,
+                        target_device_id: binding.target_device_id,
+                        status: "blocked".into(),
+                        error: Some(msg),
+                        diff_report: None,
+                        mirror_report: Some(report),
+                    });
+                }
                 Ok(report) => {
                     let mut updated = binding.clone();
                     updated.applied_revision += 1;
@@ -995,7 +1058,7 @@ async fn trigger_group_rule_sync_inner(
                 Some(vid) => Some(vid),
                 None => {
                     fetch_remote_default_vault_id(
-                        &state.http_client,
+                        &peer.http,
                         &peer.endpoint_base_url,
                         peer.session_cookie.as_deref(),
                     )
@@ -1015,17 +1078,93 @@ async fn trigger_group_rule_sync_inner(
             peer.fingerprint,
         )?;
 
-        match engine
+        let mut attempt = engine
             .sync_binding_v2(
                 &rule,
                 &effective_binding,
                 &generation,
                 &state.client_device_id,
             )
-            .await
+            .await;
+        if matches!(
+            attempt,
+            Err(
+                lanvault_client::ClientError::RemoteRejected { status: 401, .. }
+                    | lanvault_client::ClientError::RemoteStatus { status: 401, .. }
+            )
+        ) {
+            if let Ok(new) = crate::api::renew_peer_session(state, &peer).await {
+                engine.update_session_cookie(new.session_cookie).await;
+                attempt = engine
+                    .sync_binding_v2(
+                        &rule,
+                        &effective_binding,
+                        &generation,
+                        &state.client_device_id,
+                    )
+                    .await;
+            }
+        }
+        // Locally created device groups have no server-side catalog lease yet.
+        // Back up their first-generation data as an ordinary peer-owned snapshot
+        // in the explicitly permitted vault. Never bypass a denied/expired lease.
+        if matches!(&attempt,Err(lanvault_client::ClientError::RemoteRejected{status:404,body}) if body.contains("rule_target_binding"))
+            && rule.mode == SyncRuleMode::DiffBackup
+            && effective_binding.applied_revision == 0
+            && generation.complete
         {
+            if let Some(vault) = effective_binding.target_vault_id.clone() {
+                let db = Arc::clone(&state.client_db);
+                let source = PathBuf::from(&rule.source_root);
+                let slot = format!(
+                    "group-{}",
+                    hex::encode(lanvault_core::blake3_hash(
+                        format!("{}:{}:{}", peer.device_id, rule.rule_id, binding.binding_id)
+                            .as_bytes()
+                    ))
+                );
+                let scan_slot = slot.clone();
+                let scan_vault = vault.clone();
+                let diff = tokio::task::spawn_blocking(move || {
+                    lanvault_client::reconcile_directory(&db, &scan_slot, &scan_vault, &source)
+                })
+                .await?;
+                attempt = match diff {
+                    Ok(diff) => engine
+                        .sync_diff(&state.client_db, &slot, &vault, &diff)
+                        .await
+                        .map(|s| BindingSyncReport {
+                            binding_id: binding.binding_id.clone(),
+                            rule_id: rule.rule_id.clone(),
+                            operation_id: s.snapshot_id,
+                            added: diff.added.len(),
+                            updated: diff.modified.len(),
+                            marked_deleted: diff.deleted.len(),
+                            unchanged: diff.unchanged_count,
+                            bytes_processed: s.bytes_processed,
+                            chunks_uploaded: s.chunks_uploaded,
+                            chunks_deduplicated: s.chunks_deduplicated,
+                            ..Default::default()
+                        }),
+                    Err(err) => Err(err),
+                };
+            }
+        }
+        match attempt {
             Ok(report) => {
-                let mut updated = effective_binding.clone();
+                let Some(mut updated) = state
+                    .client_db
+                    .get_rule_target_binding(&binding.binding_id)?
+                    .filter(|current| {
+                        current.enabled
+                            && current.revoked_at.is_none()
+                            && current.target_device_id == binding.target_device_id
+                            && current.target_vault_id == binding.target_vault_id
+                    })
+                else {
+                    continue;
+                };
+                updated.target_vault_id = effective_binding.target_vault_id.clone();
                 if let Some(new_rev) = report.new_revision {
                     updated.applied_revision = new_rev;
                     updated.last_source_gen += 1;
@@ -1044,7 +1183,10 @@ async fn trigger_group_rule_sync_inner(
                 });
             }
             Err(lanvault_client::ClientError::Http(ref http_err))
-                if http_err.is_connect() || http_err.is_timeout() =>
+                if http_err.is_connect()
+                    || http_err.is_timeout()
+                    || http_err.is_request()
+                    || http_err.is_body() =>
             {
                 let msg = format!("target peer unreachable: {http_err}");
                 state.client_db.update_binding_status(
@@ -1056,6 +1198,25 @@ async fn trigger_group_rule_sync_inner(
                     binding_id: binding.binding_id,
                     target_device_id: binding.target_device_id,
                     status: "offline_pending".to_string(),
+                    error: Some(msg),
+                    diff_report: None,
+                    mirror_report: None,
+                });
+            }
+            Err(
+                lanvault_client::ClientError::RemoteStatus { status, .. }
+                | lanvault_client::ClientError::RemoteRejected { status, .. },
+            ) if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) => {
+                let msg = format!("对端暂时不可用（HTTP {status}），稍后自动恢复");
+                state.client_db.update_binding_status(
+                    &binding.binding_id,
+                    "offline_pending",
+                    Some(&msg),
+                )?;
+                outcomes.push(BindingSyncOutcome {
+                    binding_id: binding.binding_id,
+                    target_device_id: binding.target_device_id,
+                    status: "offline_pending".into(),
                     error: Some(msg),
                     diff_report: None,
                     mirror_report: None,
@@ -1179,6 +1340,66 @@ pub async fn list_binding_versions(
     Ok(versions)
 }
 
+/// Restore into a fresh sibling directory on the same volume. Never open a
+/// previously published copy for writing, even when restoring the same version.
+fn restore_verified_file(
+    out_base: &Path,
+    display_path: &str,
+    size: u64,
+    expected_hash: Option<&[u8]>,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<PathBuf> {
+    let relative = validate_relative_snapshot_path(display_path)?;
+    #[cfg(windows)]
+    lanvault_core::normalize_canonical_path(display_path)?;
+    fs::create_dir_all(out_base)?;
+    let meta = fs::symlink_metadata(out_base)?;
+    if !meta.is_dir() || meta.is_symlink() {
+        bail!("restore destination must be a directory, not a link");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            bail!("restore destination must not be a reparse point");
+        }
+    }
+    let name = new_v2_id("restore");
+    let stage = out_base.join(format!(".{name}.partial"));
+    let published = out_base.join(name);
+    fs::create_dir(&stage)?;
+    let result = (|| -> Result<PathBuf> {
+        let staged = stage.join(&relative);
+        if let Some(parent) = staged.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create_new(&staged)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        if file.metadata()?.len() != size {
+            bail!("restored file size does not match the archived version");
+        }
+        drop(file);
+        if let Some(expected) = expected_hash {
+            let mut reader = BufReader::with_capacity(256 * 1024, File::open(&staged)?);
+            if blake3_hash_reader(&mut reader)?.as_slice() != expected {
+                bail!("restored file BLAKE3 verification failed");
+            }
+        }
+        if published.try_exists()? {
+            bail!("restore destination already exists");
+        }
+        fs::rename(&stage, &published)?;
+        Ok(published.join(relative))
+    })();
+    if result.is_err() {
+        if let Err(err) = fs::remove_dir_all(&stage) {
+            warn!("unable to clean up incomplete catalog restore: {err}");
+        }
+    }
+    result
+}
+
 pub async fn restore_catalog_version(
     binding_id: String,
     version_id: String,
@@ -1241,80 +1462,50 @@ pub async fn restore_catalog_version(
             bail!("catalog version `{vid}` has already been recycled");
         }
 
-        let out_base = PathBuf::from(&target_trim);
-        if out_base.exists() && fs::symlink_metadata(&out_base)?.file_type().is_symlink() {
-            bail!("restore target_dir `{target_trim}` must not be a symlink");
-        }
-        let rel_path = validate_relative_snapshot_path(&version.display_path)?;
-        let restore_root = out_base.join(format!("restore_{}", version.version_id));
-        let dest_path = restore_root.join(rel_path);
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         let archive_file = archive_root.join(&bid).join(&vid);
-        let restored_bytes = if archive_file.is_file() {
-            let actual_hash = {
-                let f = File::open(&archive_file)?;
-                let mut reader = BufReader::with_capacity(256 * 1024, f);
-                blake3_hash_reader(&mut reader)?
-            };
-            if let Some(ref expected) = version.content_hash {
-                if actual_hash.as_slice() != expected.as_slice() {
-                    bail!("mirror archive integrity check failed for version `{vid}`");
-                }
-            }
-            fs::copy(&archive_file, &dest_path)?
-        } else {
-            let server_db = vault_db_opt.ok_or_else(|| {
+        let dest_path =
+            restore_verified_file(
+                Path::new(&target_trim),
+                &version.display_path,
+                version.size,
+                version.content_hash.as_deref(),
+                |dest_file| {
+                    if archive_file.is_file() {
+                        std::io::copy(&mut File::open(&archive_file)?, dest_file)?;
+                        return Ok(());
+                    }
+                    let server_db = vault_db_opt.ok_or_else(|| {
                 anyhow!("local server database is required to restore chunk-backed version `{vid}`")
             })?;
-            let vault_store = VaultStore::new(server_db);
-            let chunk_key = vault_key.derive_vault_chunk_key(&version.vault_id);
-            let chunk_hexes: Vec<String> = serde_json::from_str(&version.chunk_hashes_json)
-                .context("invalid chunk_hashes_json on catalog version")?;
-            let mut dest_file = File::create(&dest_path).with_context(|| {
-                format!("failed to create restored file {}", dest_path.display())
-            })?;
-            let mut written = 0u64;
-            for h_hex in &chunk_hexes {
-                let h_bytes = hex::decode(h_hex)
-                    .with_context(|| format!("invalid chunk hash hex `{h_hex}`"))?;
-                let hash: [u8; 32] = h_bytes
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid chunk hash length"))?;
-                let stored = vault_store.get_chunk(&version.vault_id, &hash)?;
-                let plain = unpack_chunk(
-                    &stored,
-                    &hash,
-                    Some(&chunk_key),
-                    version.vault_id.as_bytes(),
-                    CHUNK_MAX_SIZE as usize,
-                )?;
-                std::io::Write::write_all(&mut dest_file, &plain)?;
-                written += plain.len() as u64;
-            }
-            std::io::Write::flush(&mut dest_file)?;
-            drop(dest_file);
-            if let Some(ref expected) = version.content_hash {
-                let actual_hash = {
-                    let f = File::open(&dest_path)?;
-                    let mut reader = BufReader::with_capacity(256 * 1024, f);
-                    blake3_hash_reader(&mut reader)?
-                };
-                if actual_hash.as_slice() != expected.as_slice() {
-                    let _ = fs::remove_file(&dest_path);
-                    bail!("restored file BLAKE3 verification failed for version `{vid}`");
-                }
-            }
-            written
-        };
+                    let vault_store = VaultStore::new(server_db);
+                    let chunk_key = vault_key.derive_vault_chunk_key(&version.vault_id);
+                    let chunk_hexes: Vec<String> = serde_json::from_str(&version.chunk_hashes_json)
+                        .context("invalid chunk_hashes_json on catalog version")?;
+                    for h_hex in &chunk_hexes {
+                        let h_bytes = hex::decode(h_hex)
+                            .with_context(|| format!("invalid chunk hash hex `{h_hex}`"))?;
+                        let hash: [u8; 32] = h_bytes
+                            .try_into()
+                            .map_err(|_| anyhow!("invalid chunk hash length"))?;
+                        let stored = vault_store.get_chunk(&version.vault_id, &hash)?;
+                        let plain = unpack_chunk(
+                            &stored,
+                            &hash,
+                            Some(&chunk_key),
+                            version.vault_id.as_bytes(),
+                            CHUNK_MAX_SIZE as usize,
+                        )?;
+                        std::io::Write::write_all(dest_file, &plain)?;
+                    }
+                    Ok(())
+                },
+            )?;
 
         Ok(RestoreCatalogVersionResult {
             binding_id: bid,
             version_id: vid,
             path_key: version.path_key,
-            restored_bytes,
+            restored_bytes: version.size,
             output_path: dest_path.to_string_lossy().into_owned(),
         })
     })
@@ -1401,7 +1592,7 @@ pub async fn enqueue_message_text(
     let (conversation_key, frozen_targets) =
         freeze_outbox_targets(&state, &target_device_ids).await?;
     let record = enqueue_text_message(&state.client_db, &conversation_key, &frozen_targets, &text)?;
-    state.outbox_notify.notify_one();
+    state.outbox_notify.notify_waiters();
     let targets = state.client_db.list_outbox_targets(&record.client_msg_id)?;
     Ok(MessageOutboxView {
         message: record,
@@ -1433,7 +1624,7 @@ pub async fn enqueue_message_file(
     })
     .await
     .context("enqueue_message_file staging worker panicked")??;
-    state.outbox_notify.notify_one();
+    state.outbox_notify.notify_waiters();
     let targets = state.client_db.list_outbox_targets(&record.client_msg_id)?;
     Ok(MessageOutboxView {
         message: record,
@@ -1449,7 +1640,7 @@ pub async fn retry_outbox_message(client_msg_id: String) -> Result<usize> {
     let state = runtime_state()?;
     let reset = retry_failed_outbox_message(&state.client_db, msg_id)?;
     if reset > 0 {
-        state.outbox_notify.notify_one();
+        state.outbox_notify.notify_waiters();
     }
     Ok(reset)
 }
@@ -1466,4 +1657,33 @@ pub async fn list_outbox_messages(limit: Option<usize>) -> Result<Vec<MessageOut
         views.push(MessageOutboxView { message, targets });
     }
     Ok(views)
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn repeated_restores_preserve_edits_and_failed_restores_publish_nothing() {
+        let base = std::env::temp_dir().join(new_v2_id("restore-test"));
+        let hash = lanvault_core::blake3_hash(b"abc");
+        let save = |bytes: &[u8]| {
+            restore_verified_file(&base, "docs/report.txt", 3, Some(&hash), |out| {
+                out.write_all(bytes)?;
+                Ok(())
+            })
+        };
+        let first = save(b"abc").unwrap();
+        fs::write(&first, b"keep this local edit").unwrap();
+        let second = save(b"abc").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(first).unwrap(), b"keep this local edit");
+        assert_eq!(fs::read(second).unwrap(), b"abc");
+        assert!(save(b"bad").is_err());
+        assert!(save(b"ab").is_err());
+        assert!(restore_verified_file(&base, "../escape", 0, None, |_| Ok(())).is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        fs::remove_dir_all(base).unwrap();
+    }
 }

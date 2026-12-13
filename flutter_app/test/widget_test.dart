@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'dart:async';
 import 'dart:ui' show PointerDeviceKind;
 
@@ -11,10 +12,11 @@ import 'package:lanvault_app/theme/skins.dart';
 
 import 'package:lanvault_app/bridge/lanvault_bridge.dart';
 import 'package:lanvault_app/bridge/system_env_helper.dart';
-import 'package:lanvault_app/bridge/window_chrome.dart';
 import 'package:lanvault_app/features/backup/backup_screen.dart';
 import 'package:lanvault_app/features/clipboard/clipboard_screen.dart';
 import 'package:lanvault_app/features/settings/settings_screen.dart';
+import 'package:lanvault_app/features/pairing/pairing_screen.dart';
+import 'package:lanvault_app/features/desktop/desktop_host.dart';
 import 'package:lanvault_app/features/snapshots/snapshots_screen.dart';
 import 'package:lanvault_app/features/vault/vault_screen.dart';
 import 'package:lanvault_app/main.dart';
@@ -28,6 +30,11 @@ class _FakeLanVaultFfi implements LanVaultRustFfi {
     this.serverRunning = false,
     List<SyncRuleModel>? syncRules,
   }) : syncRules = syncRules ?? <SyncRuleModel>[];
+
+  @override
+  Future<Map<String, dynamic>> desktopCall(
+          String method, Map<String, Object?> payload) =>
+      throw UnsupportedError(method);
 
   bool serverRunning;
   List<SyncRuleModel> syncRules;
@@ -333,6 +340,17 @@ class _FakeLanVaultFfi implements LanVaultRustFfi {
   Future<int?> autostartLocalServer() async => serverRunning ? 7842 : null;
 
   @override
+  Future<DualStackStatus> getDualStack() async => setDualStack(false);
+
+  @override
+  Future<DualStackStatus> setDualStack(bool enabled) async =>
+      DualStackStatus(enabled: enabled, active: false, ipv6Addresses: const []);
+
+  @override
+  Future<void> updatePeerEndpoint(
+      String deviceId, String host, int port) async {}
+
+  @override
   Future<bool> getAutostartServer() async => serverRunning;
 
   @override
@@ -577,6 +595,131 @@ class _FakeLanVaultFfi implements LanVaultRustFfi {
 }
 
 void main() {
+  testWidgets(
+      'launch overlay dismisses once and shell search navigates to playback',
+      (tester) async {
+    tester.view.physicalSize = const Size(1180, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bridge = LanVaultBridge(rustFfi: _FakeLanVaultFfi());
+    final theme =
+        AppearanceController.memory(themeMode: ThemeModePreference.light);
+    addTearDown(theme.dispose);
+    await tester.pumpWidget(
+        LanVaultApp(bridge: bridge, appearance: theme, showIntro: true));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('跳过'), findsOneWidget);
+    await tester.tap(find.text('跳过'));
+    await tester.pumpAndSettle();
+    expect(find.text('跳过'), findsNothing);
+    await tester.tap(find.text('搜索功能或设备'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText).first, '开场');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('外观与动效'));
+    await tester.pumpAndSettle();
+    expect(find.text('开场动画'), findsOneWidget);
+    theme.setThemeMode(ThemeModePreference.dark);
+    await tester.pumpAndSettle();
+    expect(find.text('跳过'), findsNothing);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  test('IPv6 endpoint labels keep the port unambiguous', () {
+    expect(formatEndpoint('2001:db8::1', 7842), '[2001:db8::1]:7842');
+    expect(formatEndpoint('[::1]', 7842), '[::1]:7842');
+    expect(formatEndpoint('example.org', 443), 'example.org:443');
+    expect(formatEndpoint('192.0.2.3', 7842), '192.0.2.3:7842');
+  });
+
+  testWidgets('Pairing accepts a manual IPv6 address on a narrow screen',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final ffi = _WanFfi();
+    final bridge = LanVaultBridge(rustFfi: ffi);
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: buildLanVaultTheme(),
+      home: Scaffold(body: PairingScreen(bridge: bridge)),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加设备'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('让其他设备连接本机'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('IPv6 · 2001:db8::7'), findsOneWidget);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('手动连接'));
+    await tester.pumpAndSettle();
+    final fields = find.byType(EditableText);
+    await tester.enterText(fields.at(0), '[2001:db8::10]');
+    await tester.enterText(fields.at(1), '9842');
+    await tester.enterText(fields.at(2), '0123456789abcdef0123456789abcdef');
+    await tester.enterText(fields.at(3), '123456');
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('验证 PIN 并配对'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('验证 PIN 并配对'));
+    await tester.pumpAndSettle();
+    expect(ffi.lastPair,
+        ('[2001:db8::10]#0123456789abcdef0123456789abcdef', 9842, '123456'));
+    await tester.pump(const Duration(seconds: 3));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('desktop sharing cannot arm a stopped service', (tester) async {
+    final ffi=_HostFfi();
+    final bridge=LanVaultBridge(rustFfi:ffi);
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(MaterialApp(theme:buildLanVaultTheme(),home:Scaffold(body:DesktopHost(bridge:bridge))));
+    await tester.tap(find.text('允许本次连接请求'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('本机存储服务尚未启动'),findsOneWidget);
+    expect(ffi.polled,isFalse);
+  });
+
+  testWidgets('desktop sharing requires consent and stops on hide',
+      (tester) async {
+    final ffi = _HostFfi()..serverRunning = true;
+    final bridge = LanVaultBridge(rustFfi: ffi);
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: buildLanVaultTheme(),
+      home: Scaffold(body: DesktopHost(bridge: bridge)),
+    ));
+    expect(ffi.polled, isFalse);
+    await tester.tap(find.text('允许本次连接请求'));
+    await tester.pumpAndSettle();
+    expect(find.text('guest'), findsOneWidget);
+    expect(ffi.allowed, isNull);
+    await tester.tap(find.text('仅允许查看'));
+    await tester.pumpAndSettle();
+    expect(ffi.allowed, isFalse);
+    expect(find.text('共享中 · 仅查看'), findsOneWidget);
+    await tester.tap(find.text('立即停止共享'));
+    await tester.pumpAndSettle();
+    expect(ffi.stopped, 1);
+    await tester.tap(find.text('允许本次连接请求'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('允许查看和控制'));
+    await tester.pumpAndSettle();
+    expect(ffi.allowed, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pumpAndSettle();
+    expect(ffi.stopped, 2);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('未共享'), findsOneWidget);
+    expect(ffi.allowed, isNull);
+  });
+
   tearDown(() {
     NeuToast.dismiss();
   });
@@ -786,7 +929,9 @@ void main() {
     );
     await mouse.removePointer();
     await tester.pump();
-  }, skip: !WindowChrome.isSupported);
+  },
+      skip: !Platform.isWindows,
+      variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('settings uses shared rail, inline scrub, and subdued dividers',
       (tester) async {
@@ -807,8 +952,11 @@ void main() {
         of: find.byType(SettingsScreen),
         matching: find.byType(NavRailItem),
       ),
-      findsNWidgets(6),
+      findsNothing,
     );
+    for (final section in SettingsSection.values) {
+      expect(find.widgetWithText(NavRailItem, section.label), findsOneWidget);
+    }
 
     await tester.tap(find.text('Web 访问与安全').first);
     await tester.pumpAndSettle();
@@ -1181,9 +1329,12 @@ void main() {
     }
   });
 
-  test('default light palette status colors and Chinese typography meet craft floor', () {
+  test(
+      'default light palette status colors and Chinese typography meet craft floor',
+      () {
     expect(
-      contrastRatio(defaultLightPalette.textSecondary, defaultLightPalette.canvas),
+      contrastRatio(
+          defaultLightPalette.textSecondary, defaultLightPalette.canvas),
       greaterThanOrEqualTo(4.5),
     );
     expect(
@@ -1191,11 +1342,13 @@ void main() {
       greaterThanOrEqualTo(3.0),
     );
     expect(
-      contrastRatio(defaultLightPalette.healthyAlt, defaultLightPalette.healthySoft),
+      contrastRatio(
+          defaultLightPalette.healthyAlt, defaultLightPalette.healthySoft),
       greaterThanOrEqualTo(4.5),
     );
     expect(
-      contrastRatio(defaultLightPalette.warning, defaultLightPalette.folderGoldSoft),
+      contrastRatio(
+          defaultLightPalette.warning, defaultLightPalette.folderGoldSoft),
       greaterThanOrEqualTo(4.5),
     );
     expect(
@@ -1348,7 +1501,8 @@ void main() {
     await tester.tap(find.text('设置').first);
     await tester.pumpAndSettle();
     expect(find.byType(SettingsScreen), findsOneWidget);
-    expect(find.byKey(const ValueKey<String>('settings-rail')), findsOneWidget);
+    expect(
+        find.byKey(const ValueKey<String>('workspace-rail')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('settings-detail-panel')),
         findsOneWidget);
     final contentRect = tester.getRect(find.byType(SlideSwitchViewport));
@@ -1360,6 +1514,8 @@ void main() {
       findsNothing,
     );
 
+    await tester.tap(find.textContaining('返回工作台').first);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('存储').first);
     await tester.pumpAndSettle();
     expect(find.byType(SettingsScreen), findsNothing);
@@ -1402,19 +1558,21 @@ void main() {
     }
 
     final lightSurface = controller.themeData.extension<NeuTheme>()!.surface;
-    expect(panelColor('settings-rail'), lightSurface);
+    expect(panelColor('workspace-rail'),
+        controller.themeData.extension<NeuTheme>()!.chromeSurface);
     expect(panelColor('settings-detail-panel'), lightSurface);
 
     controller.setThemeMode(ThemeModePreference.dark);
     await tester.pumpAndSettle();
     final darkTheme = controller.themeData.extension<NeuTheme>()!;
-    expect(panelColor('settings-rail'), darkTheme.surface);
+    expect(panelColor('workspace-rail'), darkTheme.chromeSurface);
     expect(panelColor('settings-detail-panel'), darkTheme.surface);
-    expect(panelColor('settings-rail'), isNot(lightSurface));
+    expect(panelColor('workspace-rail'), isNot(lightSurface));
 
     controller.setThemeMode(ThemeModePreference.light);
     await tester.pumpAndSettle();
-    expect(panelColor('settings-rail'), lightSurface);
+    expect(panelColor('workspace-rail'),
+        controller.themeData.extension<NeuTheme>()!.chromeSurface);
     expect(panelColor('settings-detail-panel'), lightSurface);
     expect(tester.takeException(), isNull);
   });
@@ -1479,7 +1637,7 @@ void main() {
       expect(controller.themeMode, ThemeModePreference.light);
     }
     expect(tester.takeException(), isNull);
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }
 
 class _ThrowingPairRejectFfi extends _FakeLanVaultFfi {
@@ -1542,5 +1700,68 @@ class _DelayedSnapshotsFfi extends _FakeLanVaultFfi {
     }
     return Future<List<SnapshotSummaryModel>>.value(
         const <SnapshotSummaryModel>[]);
+  }
+}
+
+class _WanFfi extends _FakeLanVaultFfi {
+  (String, int, String)? lastPair;
+
+  @override
+  Future<PairingInfoModel> getPairingInfo() async => const PairingInfoModel(
+        serverRunning: true,
+        lanIp: '192.0.2.7',
+        port: 7842,
+        pairingPin: '234567',
+        pairingQrUri: 'lanvault://pair?fp=0123456789abcdef0123456789abcdef',
+      );
+
+  @override
+  Future<DualStackStatus> getDualStack() async => const DualStackStatus(
+      enabled: true, active: true, ipv6Addresses: ['2001:db8::7']);
+
+  @override
+  Future<String> pairWithPin({
+    required String ip,
+    required int port,
+    required String pin,
+  }) async {
+    lastPair = (ip, port, pin);
+    return 'peer-1';
+  }
+}
+
+class _HostFfi extends _FakeLanVaultFfi {
+  bool polled = false;
+  bool? allowed;
+  int stopped = 0;
+
+  @override
+  Future<Map<String, dynamic>> desktopCall(
+      String method, Map<String, Object?> payload) async {
+    const request = <String, dynamic>{
+      'device_id': 'lv-guest',
+      'device_name': 'guest',
+      'id': 's-123',
+      'control': true,
+    };
+    switch (method) {
+      case 'desktop_host_poll':
+        polled = true;
+        return {
+          'requests': [if (allowed == null) request],
+          'session': allowed == null ? null : {...request, 'control': allowed},
+        };
+      case 'desktop_host_respond':
+        expect(payload['id'], 's-123');
+        expect(payload['accept'], isTrue);
+        allowed = payload['control'] as bool;
+        return {'ok': true};
+      case 'desktop_host_stop':
+        stopped++;
+        allowed = null;
+        return {'ok': true};
+      default:
+        throw UnsupportedError(method);
+    }
   }
 }

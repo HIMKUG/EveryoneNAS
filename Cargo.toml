@@ -6,6 +6,7 @@ members = [
     "crates/lanvault-client",
     "crates/lanvault-ffi",
     "crates/lanvault-win-svc",
+    "crates/lanvault-relay",
 ]
 
 [workspace.package]

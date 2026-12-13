@@ -403,6 +403,34 @@ impl ResumableFileTransferClient {
         self.send_with_reconciliation(file_path, &transfer_id, &prepared).await
     }
 
+    /// A queued file has a durable id and a complete BLAKE3 computed while staging.
+    /// Query the receiver before reading any data. Only missing parts are read and
+    /// hashed. The receiver also checks the original full digest before committing.
+    pub(crate) async fn send_staged(
+        &self,
+        file_path: &Path,
+        message: &lanvault_core::MessageOutboxRecord,
+    ) -> Result<(), ClientError> {
+        let meta = tokio::fs::symlink_metadata(file_path).await?;
+        if !meta.is_file() || meta.len() != message.size_bytes
+            || message.size_bytes > lanvault_core::MAX_TRANSFER_FILE_BYTES
+        {
+            return Err(ClientError::InvalidInput("staged file size or type changed".into()));
+        }
+        let hash = message.file_hash_hex.clone().ok_or_else(|| {
+            ClientError::InvalidInput("missing staged file digest".into())
+        })?;
+        let prepared = PreparedTransfer {
+            filename: message.title.clone(),
+            size: message.size_bytes,
+            hash,
+            part_hashes: Vec::new(),
+        };
+        // The receiver scopes this id to the sender. Replaying a lost commit
+        // response or restarting the app must not allocate a second destination.
+        self.send_with_reconciliation(file_path, &message.client_msg_id, &prepared).await
+    }
+
     pub async fn send_file_resumable_with_state(
         &self,
         file_path: &Path,
@@ -470,6 +498,7 @@ impl ResumableFileTransferClient {
         const PARALLEL_PARTS: usize = 4;
         #[derive(Deserialize)]
         struct InitResponse {
+            transfer_id: String,
             total_parts: u64,
             received_parts: Vec<u64>,
         }
@@ -486,7 +515,8 @@ impl ResumableFileTransferClient {
             }));
         let init_data: InitResponse =
             send_transfer_request(init, self.session_cookie.as_deref()).await?.json().await?;
-        if init_data.total_parts != file.part_hashes.len() as u64
+        if init_data.transfer_id != transfer_id
+            || init_data.total_parts != file.size.div_ceil(TRANSFER_PART_SIZE).max(1)
             || init_data.received_parts.iter().any(|&index| index >= init_data.total_parts)
         {
             return Err(ClientError::InvalidInput("invalid transfer progress from receiver".into()));
@@ -494,11 +524,11 @@ impl ResumableFileTransferClient {
         let received: std::collections::HashSet<_> = init_data.received_parts.into_iter().collect();
 
         let mut parts = tokio::task::JoinSet::new();
-        for (index, &expected_hash) in file.part_hashes.iter().enumerate() {
-            let index = index as u64;
+        for index in 0..init_data.total_parts {
             if received.contains(&index) {
                 continue;
             }
+            let expected_hash = file.part_hashes.get(index as usize).copied();
             if parts.len() == PARALLEL_PARTS {
                 parts.join_next().await.expect("pending part")
                     .map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
@@ -510,7 +540,7 @@ impl ResumableFileTransferClient {
             let cookie = self.session_cookie.clone();
             let url = format!("{}/api/transfers/{transfer_id}/parts/{index}", self.endpoint_base_url);
             parts.spawn(async move {
-                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ClientError> {
+                let (bytes, part_hash) = tokio::task::spawn_blocking(move || -> Result<_, ClientError> {
                     use std::io::{Read, Seek, SeekFrom};
 
                     let mut bytes = vec![0; len];
@@ -519,19 +549,20 @@ impl ResumableFileTransferClient {
                         source.seek(SeekFrom::Start(offset))?;
                         source.read_exact(&mut bytes)?;
                     }
-                    if lanvault_core::blake3_hash(&bytes) != expected_hash {
+                    let part_hash = lanvault_core::blake3_hash(&bytes);
+                    if expected_hash.is_some_and(|expected| expected != part_hash) {
                         return Err(ClientError::InvalidInput(
                             "source file changed while uploading its parts".into(),
                         ));
                     }
-                    Ok(bytes)
+                    Ok((bytes, part_hash))
                 })
                 .await
                 .map_err(|err| ClientError::Io(std::io::Error::other(err)))??;
                 let request = http.put(url)
                     .timeout(Duration::from_secs(300))
                     .header("Content-Type", "application/octet-stream")
-                    .header("X-LanVault-Part-Blake3", hex::encode(expected_hash))
+                    .header("X-LanVault-Part-Blake3", hex::encode(part_hash))
                     .body(bytes);
                 send_transfer_request(request, cookie.as_deref()).await?;
                 Ok::<(), ClientError>(())
@@ -543,7 +574,16 @@ impl ResumableFileTransferClient {
 
         let url = format!("{}/api/transfers/{transfer_id}/commit", self.endpoint_base_url);
         let commit = self.http.post(url).timeout(Duration::from_secs(30 * 60));
-        send_transfer_request(commit, self.session_cookie.as_deref()).await?;
+        #[derive(Deserialize)]
+        struct CommitResponse {
+            ok: bool,
+            size_bytes: u64,
+        }
+        let ack: CommitResponse =
+            send_transfer_request(commit, self.session_cookie.as_deref()).await?.json().await?;
+        if !ack.ok || ack.size_bytes != file.size {
+            return Err(ClientError::InvalidInput("invalid transfer commit receipt".into()));
+        }
         Ok(())
     }
 }

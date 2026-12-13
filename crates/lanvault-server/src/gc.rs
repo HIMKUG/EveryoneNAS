@@ -124,7 +124,8 @@ impl GarbageCollector {
                 "vault_id={vault_id}, snapshots={evaluated_snapshots}"
             )),
         );
-        let expired_count = self.db.delete_snapshots_batch(&expired_ids)? as u64;
+        let expired_ids = self.db.expire_snapshots(&expired_ids)?;
+        let expired_count = expired_ids.len() as u64;
         if !expired_ids.is_empty() {
             if let Ok(roots) = self.vault_store.manifest_backup_roots(vault_id) {
                 for root in roots {
@@ -146,11 +147,10 @@ impl GarbageCollector {
         // Recycle expired mirror archive catalog versions (`expires_at <= now_ts AND recycled_at IS NULL`)
         // before orphan chunk reclamation; diff_backup versions (`expires_at IS NULL`) and
         // `source_deleted = 1` current entries remain untouched.
-        let recycled_versions = self
+        let total_recycled = self
             .db
-            .recycle_expired_catalog_versions(now_unix_secs, 500)?;
-        if !recycled_versions.is_empty() {
-            let total_recycled: usize = recycled_versions.iter().map(|(_, count)| *count).sum();
+            .recycle_expired_catalog_versions_for_vault(vault_id, now_unix_secs, 500)?;
+        if total_recycled > 0 {
             tracing::info!(
                 vault_id = %vault_id,
                 total_recycled,

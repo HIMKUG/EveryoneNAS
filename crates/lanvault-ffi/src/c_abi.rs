@@ -22,6 +22,13 @@ struct PairWithPinPayload {
 }
 
 #[derive(Deserialize)]
+struct UpdatePeerEndpointPayload {
+    device_id: String,
+    ip: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
 struct EnableAutoReconnectPayload {
     enabled: bool,
 }
@@ -100,6 +107,7 @@ struct ImportKeyBackupPayload {
 struct RestoreSnapshotPayload {
     snapshot_id: String,
     target_dir: String,
+    paths: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -157,6 +165,11 @@ fn dispatch_json(fn_name: &str, payload_json: &str) -> Result<Value> {
 
 fn dispatch_json_inner(fn_name: &str, payload_json: &str) -> Result<Value> {
     match fn_name {
+        "network_action" => api::block_on(crate::paired_sync::dispatch(payload_json))?,
+        "desktop_request" | "desktop_poll" | "desktop_input" | "desktop_close"
+        | "desktop_host_poll" | "desktop_host_respond" | "desktop_host_stop" => {
+            api::block_on(crate::desktop::dispatch(fn_name, payload_json))?
+        }
         "start_mdns_scan" => {
             let peers = api::poll_mdns_peers()?;
             Ok(json!({ "ok": true, "peers": peers }))
@@ -166,6 +179,26 @@ fn dispatch_json_inner(fn_name: &str, payload_json: &str) -> Result<Value> {
                 serde_json::from_str(payload_json).context("invalid pair_with_pin JSON payload")?;
             let device_id = api::block_on(api::pair_with_pin(req.ip, req.port, req.pin))??;
             Ok(json!({ "ok": true, "device_id": device_id }))
+        }
+        "update_peer_endpoint" => {
+            let req: UpdatePeerEndpointPayload = serde_json::from_str(payload_json)
+                .context("invalid update_peer_endpoint JSON payload")?;
+            let device_id = api::block_on(api::update_peer_endpoint(req.device_id, req.ip, req.port))??;
+            Ok(json!({ "ok": true, "device_id": device_id }))
+        }
+        "get_dual_stack" | "set_dual_stack" => {
+            let value = if fn_name == "set_dual_stack" {
+                Some(serde_json::from_str::<SetBoolPayload>(payload_json)?.enabled)
+            } else {
+                None
+            };
+            let (enabled, active) = api::block_on(api::dual_stack_state(value))??;
+            Ok(json!({
+                "ok": true,
+                "enabled": enabled,
+                "active": active,
+                "ipv6_addresses": crate::endpoint::ipv6_addresses(),
+            }))
         }
         "request_pairing" => {
             let req: RequestPairingPayload = serde_json::from_str(payload_json)
@@ -472,10 +505,30 @@ fn dispatch_json_inner(fn_name: &str, payload_json: &str) -> Result<Value> {
             ))??;
             Ok(json!({ "ok": true, "sent": res.sent, "file_path": res.file_path }))
         }
+        "snapshot_holds" => {
+            let req: serde_json::Value = serde_json::from_str(payload_json)?;
+            let target = match req.get("snapshot_id") {
+                None => None,
+                Some(id) => Some((
+                    id.as_str().context("invalid snapshot ID")?.to_owned(),
+                    serde_json::from_value::<u32>(req["days"].clone())?,
+                )),
+            };
+            api::block_on(api::snapshot_holds(target))?
+        }
+        "peer_snapshots" => {
+            let snapshots = api::block_on(api::peer_snapshots())??;
+            Ok(json!({"ok":true,"snapshots":snapshots}))
+        }
+        "snapshot_index" => {
+            let value: serde_json::Value = serde_json::from_str(payload_json)?;
+            let id = value["snapshot_id"].as_str().context("missing snapshot_id")?;
+            api::block_on(api::snapshot_index(id.to_string()))?
+        }
         "restore_snapshot" => {
             let req: RestoreSnapshotPayload = serde_json::from_str(payload_json)
                 .context("invalid restore_snapshot JSON payload")?;
-            let res = api::block_on(api::restore_snapshot(req.snapshot_id, req.target_dir))??;
+            let res = api::block_on(api::restore_selection(req.snapshot_id, req.target_dir, req.paths))??;
             let mut obj = serde_json::to_value(res)?;
             if let Some(map) = obj.as_object_mut() {
                 map.insert("ok".to_string(), json!(true));
@@ -817,7 +870,8 @@ pub unsafe extern "C" fn lanvault_ffi_free_bytes(ptr: *mut u8, len: usize) {
     }
 }
 
-#[cfg(target_os = "android")]
+// Keep the raw JNI exports type-checked by host unit-test builds as well.
+#[cfg(any(test, target_os = "android"))]
 mod android_jni {
     use std::ffi::c_void;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -885,8 +939,9 @@ mod android_jni {
         quota_gb: i64,
         port: i32,
         supplied_web_password: Option<String>,
-        daemon_mode: bool,
+        daemon_dual_stack: Option<bool>,
     ) -> JBoolean {
+        let daemon_mode = daemon_dual_stack.is_some();
         let Some(path) = (unsafe { jstring_to_rust_string(env, vault_path) }) else {
             error!("JNI start server received null or invalid UTF-16 vaultPath");
             return JNI_FALSE;
@@ -918,11 +973,12 @@ mod android_jni {
         };
 
         let outcome = if daemon_mode {
-            api::block_on_daemon(api::start_local_server_for_daemon(
+            api::block_on_daemon(api::start_local_server_internal(
                 path,
                 quota_gb as u64,
                 web_password,
                 requested_port,
+                daemon_dual_stack,
             ))
         } else {
             api::block_on(api::start_local_server_with_port(
@@ -966,6 +1022,21 @@ mod android_jni {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_com_lanvault_app_privilege_KeepAliveService_nativeDualStackEnabled(
+        _env: JniEnvPtr,
+        _class: JClass,
+    ) -> JBoolean {
+        match catch_unwind(api::app_dual_stack_setting) {
+            Ok(Ok(true)) => JNI_TRUE,
+            Ok(Ok(false)) => JNI_FALSE,
+            _ => {
+                error!("unable to read app dual-stack setting; keeping IPv4-only binding");
+                JNI_FALSE
+            }
+        }
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_com_lanvault_app_privilege_ShizukuUserService_nativeStartServer(
         env: JniEnvPtr,
         _class: JClass,
@@ -973,6 +1044,7 @@ mod android_jni {
         quota_gb: i64,
         port: i32,
         web_password: JString,
+        dual_stack: JBoolean,
     ) -> JBoolean {
         catch_unwind(AssertUnwindSafe(|| {
             jni_start_server_impl(
@@ -981,7 +1053,7 @@ mod android_jni {
                 quota_gb,
                 port,
                 unsafe { jstring_to_rust_string(env, web_password) },
-                true,
+                Some(dual_stack == JNI_TRUE),
             )
         }))
         .unwrap_or_else(|_| {
@@ -1009,6 +1081,7 @@ mod android_jni {
         quota_gb: i64,
         port: i32,
         web_password: JString,
+        dual_stack: JBoolean,
     ) -> JBoolean {
         catch_unwind(AssertUnwindSafe(|| {
             jni_start_server_impl(
@@ -1017,7 +1090,7 @@ mod android_jni {
                 quota_gb,
                 port,
                 unsafe { jstring_to_rust_string(env, web_password) },
-                true,
+                Some(dual_stack == JNI_TRUE),
             )
         }))
         .unwrap_or_else(|_| {
@@ -1055,7 +1128,7 @@ mod android_jni {
                 quota_gb,
                 port,
                 unsafe { jstring_to_rust_string(env, web_password) },
-                false,
+                None,
             )
         }))
         .unwrap_or_else(|_| {

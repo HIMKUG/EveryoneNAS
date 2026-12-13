@@ -1,8 +1,4 @@
-// EveryoneNAS 全新柔冰蓝 / 纯白轻拟态玻璃卡片设计系统
-// 完整保留 NeuCard / NeuButton / NeuSwitch / NeuInsetField / NeuSegmentedControl /
-// NeuDropdown / NeuProgressBar 公开 API，并新增 NeuStatusBadge / StorageDonutRing /
-// BrandLogoMark / BrandLogoFull。
-
+// Shared workspace typography, surfaces and controls.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -10,6 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'skins.dart';
+import 'brand_mark.dart';
+import 'control_metrics.dart';
+import 'nav_icons.dart';
+export 'control_metrics.dart';
 
 enum MotionSpeed {
   fast(1.0, '极速'),
@@ -159,10 +159,10 @@ abstract final class NeuMotion {
 
 /// 同心圆角 Token 与嵌套计算公式。
 abstract final class NeuRadius {
-  static const double card = 18.0;
-  static const double group = 14.0;
-  static const double segmentedTrack = 12.0;
-  static const double control = 12.0;
+  static const double card = 11.0;
+  static const double group = 10.0;
+  static const double segmentedTrack = 9.0;
+  static const double control = 8.0;
   static const double pill = 999.0;
 
   static double concentric(double outer, double padding, {double min = 8.0}) {
@@ -180,8 +180,24 @@ abstract final class NeuSpace {
 }
 
 /// 布局与平台 Token；组件颜色统一从 [NeuTheme] 读取。
+/// 字体家族绑定三档真实字重（均为 SIL OFL 1.1）：
+/// - 350 Normal (`SourceHanSansSC-Normal.woff2`)：导航分组提示、次级路径与元数据；
+/// - 500 Medium (`SourceHanSansOLD-Medium.woff2`)：正文、对象名称与常规操作按钮；
+/// - 700 Bold (`SourceHanSansOLD-Bold.woff2`)：页面标题、分区标题与主导航可点击栏目。
+/// 保留原家族键名 `SourceHanSansOLD-Medium` 兼容既有测试与字体注册表，
+/// 三份 SFNT 按各自的 OS/2 usWeightClass（350/500/700）在 Skia 中自动匹配。
 abstract final class NeuTokens {
-  static const String appFontFamily = 'SourceHanSansSC';
+  static const String appFontFamily = 'SourceHanSansOLD-Medium';
+  static const String appFontAsset = 'assets/fonts/SourceHanSansOLD-Medium.woff2';
+  static const String appFontNormalAsset =
+      'assets/fonts/SourceHanSansSC-Normal.woff2';
+  static const String appFontBoldAsset =
+      'assets/fonts/SourceHanSansOLD-Bold.woff2';
+  static const List<String> appFontAssets = <String>[
+    appFontNormalAsset,
+    appFontAsset,
+    appFontBoldAsset,
+  ];
   static const List<String> appFontFamilyFallback = <String>[
     'Microsoft YaHei UI',
     'Microsoft YaHei',
@@ -191,11 +207,14 @@ abstract final class NeuTokens {
     'Roboto',
     'sans-serif',
   ];
+  // 导航栏由纯文字升级为“17px 线性 SVG + 15px 粗体栏目名 + 右侧两位数计数列”，
+  // 宽度从 208 扩至 218，使「Web 访问与安全」和带计数的「设备 99」在大字体缩放前不截断。
+  static const double railWidth = 218;
   static const double breakpointWide = 840.0;
-  static const double maxContentWidth = 1180.0;
+  static const double maxContentWidth = 1360.0;
 
-  static const double minTouchTarget = 42.0;
-  static const double minMobileTouchTarget = 46.0;
+  static const double minTouchTarget = 36.0;
+  static const double minMobileTouchTarget = 48.0;
 
   static const double spaceXs = NeuSpace.xs;
   static const double spaceSm = NeuSpace.sm;
@@ -204,8 +223,9 @@ abstract final class NeuTokens {
 
   static double resolveMinTouchTarget(BuildContext context) {
     final platform = Theme.of(context).platform;
-    final isMobile =
-        platform == TargetPlatform.android || platform == TargetPlatform.iOS;
+    final isMobile = MediaQuery.sizeOf(context).width < breakpointWide ||
+        platform == TargetPlatform.android ||
+        platform == TargetPlatform.iOS;
     return isMobile ? minMobileTouchTarget : minTouchTarget;
   }
 }
@@ -278,10 +298,29 @@ class NeuTheme extends ThemeExtension<NeuTheme> {
   Color get dialogBarrier => palette.dialogBarrier;
   Color get switchTrackDisabled => palette.switchTrackDisabled;
   Color get switchTrackOff => palette.switchTrackOff;
-  List<BoxShadow> get extrudedShadows => palette.extrudedShadows;
-  List<BoxShadow> get controlShadows => palette.controlShadows;
-  List<BoxShadow> get primaryButtonShadows => palette.primaryButtonShadows;
-  List<BoxShadow> get pressedShadows => palette.pressedShadows;
+  List<BoxShadow> get extrudedShadows => [
+        BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? .19 : .038),
+            blurRadius: 22,
+            offset: const Offset(0, 7)),
+        BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? .12 : .035),
+            blurRadius: 3,
+            offset: const Offset(0, 1)),
+      ];
+  List<BoxShadow> get controlShadows => [
+        BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? .20 : .06),
+            blurRadius: 4,
+            offset: const Offset(0, 1)),
+      ];
+  List<BoxShadow> get primaryButtonShadows => [
+        BoxShadow(
+            color: accent.withValues(alpha: isDark ? .06 : .13),
+            blurRadius: 9,
+            offset: const Offset(0, 3)),
+      ];
+  List<BoxShadow> get pressedShadows => const [];
   Color get transparent => palette.transparent;
 
   Color get primaryGradientStart => palette.primaryGradientStart ?? accent;
@@ -298,37 +337,13 @@ class NeuTheme extends ThemeExtension<NeuTheme> {
         colors: <Color>[accentPressed, primaryGradientStart],
       );
 
-  /// Dark mode uses a deeper action blue so primary buttons do not read as
-  /// white cards with black text. Light mode keeps the brand accent.
-  Color get primaryAction => isDark
-      ? Color.lerp(accent, const Color(0xFF0B1220), 0.55)!
-      : primaryGradientStart;
-
-  Color get primaryActionPressed => isDark
-      ? Color.lerp(accentPressed, const Color(0xFF0B1220), 0.62)!
-      : accentPressed;
-
+  Color get primaryAction => primaryGradientStart;
+  Color get primaryActionPressed => accentPressed;
   LinearGradient get primaryActionGradient => LinearGradient(
-        begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-        colors: <Color>[
-          primaryAction,
-          isDark
-              ? Color.lerp(accentLight, const Color(0xFF0B1220), 0.35)!
-              : accentLight,
-        ],
-      );
-
-  LinearGradient get primaryActionPressedGradient => LinearGradient(
-        begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-        colors: <Color>[
-          primaryActionPressed,
-          isDark
-              ? Color.lerp(accent, const Color(0xFF0B1220), 0.45)!
-              : primaryGradientStart,
-        ],
-      );
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [accentLight, primaryAction]);
+  LinearGradient get primaryActionPressedGradient => pressedGradient;
 
   SweepGradient get chartGradient => SweepGradient(
         startAngle: -math.pi / 2,
@@ -432,56 +447,42 @@ ThemeData buildLanVaultTheme({
     motionSpeed: motionSpeed,
   );
 
+  // 排版字重阶梯：绑定三档真实字重（Normal 350 -> w400 / Medium 500 -> w500 / Bold 700 -> w700）。
+  // 中文标题保持 0 字距以避免方块字挤压，通过字重、字号与墨色共同建立扫描层级。
+  TextStyle type(
+    double size,
+    double line, {
+    bool secondary = false,
+    bool muted = false,
+    FontWeight weight = FontWeight.w500,
+  }) =>
+      TextStyle(
+        color: muted
+            ? activePalette.slateMuted
+            : (secondary
+                ? activePalette.textSecondary
+                : activePalette.textPrimary),
+        fontSize: size,
+        height: line / size,
+        leadingDistribution: TextLeadingDistribution.even,
+        letterSpacing: 0,
+        fontWeight: weight,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      );
   final textTheme = TextTheme(
-    headlineSmall: TextStyle(
-      color: activePalette.textPrimary,
-      fontSize: 24,
-      fontWeight: FontWeight.w700,
-      letterSpacing: 0,
-    ),
-    titleLarge: TextStyle(
-      color: activePalette.textPrimary,
-      fontSize: 20,
-      fontWeight: FontWeight.w700,
-      height: 1.3,
-    ),
-    titleMedium: TextStyle(
-      color: activePalette.textPrimary,
-      fontSize: 16,
-      fontWeight: FontWeight.w600,
-      letterSpacing: 0,
-    ),
-    titleSmall: TextStyle(
-      color: activePalette.textPrimary,
-      fontSize: 14,
-      fontWeight: FontWeight.w600,
-    ),
-    bodyMedium: TextStyle(
-      color: activePalette.textPrimary,
-      fontSize: 14,
-      height: 1.45,
-    ),
-    bodySmall: TextStyle(
-      color: activePalette.textSecondary,
-      fontSize: 13,
-      height: 1.4,
-    ),
-    labelLarge: TextStyle(
-      color: activePalette.textPrimary,
-      fontSize: 14,
-      fontWeight: FontWeight.w600,
-    ),
-    labelMedium: TextStyle(
-      color: activePalette.textSecondary,
-      fontSize: 12,
-      fontWeight: FontWeight.w600,
-    ),
-    labelSmall: TextStyle(
-      color: activePalette.textSecondary,
-      fontSize: 11,
-      fontWeight: FontWeight.w600,
-    ),
-  ).apply(fontFamilyFallback: NeuTokens.appFontFamilyFallback);
+    headlineSmall: type(24, 32, weight: FontWeight.w700),
+    titleLarge: type(20, 28, weight: FontWeight.w700),
+    titleMedium: type(16, 24, weight: FontWeight.w700),
+    titleSmall: type(14, 20, weight: FontWeight.w500),
+    bodyMedium: type(14, 20, weight: FontWeight.w500),
+    bodySmall: type(13, 18, secondary: true, weight: FontWeight.w400),
+    labelLarge: type(14, 20, weight: FontWeight.w500),
+    labelMedium: type(12.5, 18, secondary: true, weight: FontWeight.w400),
+    labelSmall: type(11.5, 16, muted: true, weight: FontWeight.w400),
+  ).apply(
+    fontFamily: NeuTokens.appFontFamily,
+    fontFamilyFallback: NeuTokens.appFontFamilyFallback,
+  );
 
   return ThemeData(
     useMaterial3: true,
@@ -491,6 +492,32 @@ ThemeData buildLanVaultTheme({
     scaffoldBackgroundColor: activePalette.canvas,
     canvasColor: activePalette.canvas,
     dividerColor: activePalette.dividerSubtle,
+    dividerTheme:
+        DividerThemeData(color: activePalette.dividerSubtle, thickness: 1),
+    popupMenuTheme: PopupMenuThemeData(
+      color: activePalette.surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: 6,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.all(Radius.circular(10)),
+        side: BorderSide(color: activePalette.hairlineBorder),
+      ),
+      textStyle: textTheme.bodyMedium,
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: brightness == Brightness.dark
+            ? activePalette.surfacePressed
+            : activePalette.textPrimary,
+        borderRadius: const BorderRadius.all(Radius.circular(6)),
+      ),
+      textStyle: textTheme.labelSmall?.copyWith(
+        color: brightness == Brightness.dark
+            ? activePalette.textPrimary
+            : activePalette.surface,
+      ),
+      waitDuration: const Duration(milliseconds: 450),
+    ),
     dialogTheme: DialogThemeData(
       backgroundColor: activePalette.surface,
       barrierColor: activePalette.dialogBarrier,
@@ -500,47 +527,40 @@ ThemeData buildLanVaultTheme({
   );
 }
 
-/// 品牌图标（加载 `assets/brand/logo_mark.png`）。
 class BrandLogoMark extends StatelessWidget {
-  const BrandLogoMark({
-    super.key,
-    this.size = 28,
-  });
-
+  const BrandLogoMark({super.key, this.size = 28, this.color});
   final double size;
-
+  final Color? color;
   @override
-  Widget build(BuildContext context) {
-    return Image.asset(
-      'assets/brand/logo_mark.png',
-      width: size,
-      height: size,
-      fit: BoxFit.contain,
-      filterQuality: FilterQuality.medium,
-      semanticLabel: 'EveryoneNAS Logo',
-    );
-  }
+  Widget build(BuildContext context) => Semantics(
+        label: 'EveryoneNAS',
+        child: CustomPaint(
+            size: Size.square(size),
+            painter: NasMark(color ?? NeuTheme.of(context).textPrimary)),
+      );
 }
 
-/// 完整品牌横幅 Logo（加载 `assets/brand/logo_full.png`）。
 class BrandLogoFull extends StatelessWidget {
-  const BrandLogoFull({
-    super.key,
-    this.height = 44,
-  });
-
+  const BrandLogoFull({super.key, this.height = 44});
   final double height;
-
   @override
-  Widget build(BuildContext context) {
-    return Image.asset(
-      'assets/brand/logo_full.png',
-      height: height,
-      fit: BoxFit.contain,
-      filterQuality: FilterQuality.medium,
-      semanticLabel: 'EveryoneNAS',
-    );
-  }
+  Widget build(BuildContext context) => FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        ExcludeSemantics(
+            child:
+                BrandLanding.mark(context, BrandLogoMark(size: height * .84))),
+        SizedBox(width: height * .31),
+        BrandLanding.label(
+            context,
+            Text('EveryoneNAS',
+                style: TextStyle(
+                    color: NeuTheme.of(context).textPrimary,
+                    fontSize: height * .51,
+                    letterSpacing: -.5,
+                    height: 1.2,
+                    fontWeight: FontWeight.w700))),
+      ]));
 }
 
 /// 环形存储占比图（设计稿总览页同款：蓝紫/天蓝渐变圆环 + 居中百分比）。
@@ -597,7 +617,7 @@ class StorageDonutRing extends StatelessWidget {
                             style: TextStyle(
                               color: neu.textPrimary,
                               fontSize: numberSize,
-                              fontWeight: FontWeight.w700,
+                              fontWeight: FontWeight.w600,
                               letterSpacing: -0.5,
                               fontFeatures: const <FontFeature>[
                                 FontFeature.tabularFigures(),
@@ -744,7 +764,7 @@ class NeuStatusBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final (fg, bg) = _resolveColors(NeuTheme.of(context));
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: const BorderRadius.all(Radius.circular(NeuRadius.pill)),
@@ -763,12 +783,16 @@ class NeuStatusBadge extends StatelessWidget {
             ),
             const SizedBox(width: 6),
           ],
-          Text(
-            label,
-            style: TextStyle(
-              color: fg,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: fg,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
         ],
@@ -777,7 +801,7 @@ class NeuStatusBadge extends StatelessWidget {
   }
 }
 
-/// 纯白轻拟态玻璃卡片：支持凸起 / 凹陷 / 浅色语义底色与可选触控按压物理反馈。
+/// 通用卡片表面容器：支持凸起 / 凹陷 / 语义柔底与可选交互反馈，随浅深色及自定义皮肤自适应。
 class NeuCard extends StatefulWidget {
   const NeuCard({
     super.key,
@@ -998,9 +1022,15 @@ class NeuAnimatedExpand extends StatelessWidget {
           duration:
               Duration(milliseconds: (duration.inMilliseconds * 0.85).round()),
           curve: curve,
-          child: IgnorePointer(
-            ignoring: !expanded,
-            child: child,
+          child: ExcludeFocus(
+            excluding: !expanded,
+            child: ExcludeSemantics(
+              excluding: !expanded,
+              child: IgnorePointer(
+                ignoring: !expanded,
+                child: child,
+              ),
+            ),
           ),
         ),
       ),
@@ -1121,12 +1151,10 @@ class NeuMotionSwitcher extends StatelessWidget {
   }
 }
 
-/// 统一轻拟态弹窗容器（220ms `scale(0.95 -> 1.0) + fade` 物理入场动效）。
 /// 统一的破坏性操作确认框。
 ///
-/// 删除设备组、删除备份任务、恢复快照等动作此前都是单击即执行，对话框也
-/// 各自手写；这里固定三件事：正文写清后果、默认焦点落在「取消」、危险按钮
-/// 用 danger 语义。
+/// 删除设备组、删除备份任务、恢复快照等高风险动作使用此确认框：
+/// 写清后果、隐藏右上角误触关闭键、默认键盘焦点落在「取消」、危险按钮用 danger 语义。
 Future<bool> confirmDestructive(
   BuildContext context, {
   required String title,
@@ -1142,9 +1170,11 @@ Future<bool> confirmDestructive(
       title: title,
       subtitle: body,
       maxWidth: 440,
+      showCloseButton: false,
       actions: <Widget>[
         NeuButton(
           label: cancelLabel,
+          autofocus: true,
           onPressed: () => Navigator.of(ctx).pop(false),
         ),
         NeuButton(
@@ -1159,6 +1189,7 @@ Future<bool> confirmDestructive(
   return confirmed ?? false;
 }
 
+/// 统一模态弹窗宿主（`NeuMotion.resolveModal` 缩放 `0.94 -> 1.0` + 渐显，减动效时仅淡入）。
 Future<T?> showNeuDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
@@ -1194,33 +1225,42 @@ Future<T?> showNeuDialog<T>({
   );
 }
 
-enum NeuButtonTone { neutral, primary, danger, healthy }
+enum NeuButtonTone { neutral, primary, danger, healthy, quiet }
 
-/// 轻拟态按钮：主按钮使用设计稿同款科技蓝渐变 + 柔和投影，中性按钮使用纯白 + 细腻冷蓝边框。
+/// Action priority, visual scale and row width are orthogonal.
+/// The leading symbol is optional. Supplying an icon never replaces the label.
 class NeuButton extends StatefulWidget {
   const NeuButton({
     super.key,
     required this.label,
     required this.onPressed,
     this.icon,
+    this.glyph,
     this.tone = NeuButtonTone.neutral,
     this.loading = false,
     this.expanded = false,
     this.disabledLook = false,
-    this.radius = NeuRadius.control,
+    this.flushEnd = false,
+    this.autofocus = false,
+    this.size = ControlSize.medium,
+    this.radius,
     this.semanticLabel,
   });
 
   final String label;
   final VoidCallback? onPressed;
   final IconData? icon;
+  final AppIconGlyph? glyph;
   final NeuButtonTone tone;
   final bool loading;
   final bool expanded;
 
   /// 为 true 时渲染为深炭黑色"未就绪/禁用态"，但若仍传入 [onPressed] 则保留点击以弹出提示。
   final bool disabledLook;
-  final double radius;
+  final bool flushEnd;
+  final bool autofocus;
+  final ControlSize size;
+  final double? radius;
   final String? semanticLabel;
 
   @override
@@ -1283,6 +1323,8 @@ class _NeuButtonState extends State<NeuButton> {
     if (!_enabled) return neu.textSecondary;
     return switch (widget.tone) {
       NeuButtonTone.neutral => neu.textPrimary,
+      NeuButtonTone.quiet =>
+        _hovered || _focused ? neu.textPrimary : neu.textSecondary,
       NeuButtonTone.primary => pickContrastInk(background),
       NeuButtonTone.danger => pickContrastInk(background),
       NeuButtonTone.healthy => pickContrastInk(background),
@@ -1293,6 +1335,11 @@ class _NeuButtonState extends State<NeuButton> {
     if (widget.disabledLook) return neu.disabledDarkSurface;
     if (!_enabled) return neu.insetColor;
     return switch (widget.tone) {
+      NeuButtonTone.quiet => _pressed
+          ? neu.surfacePressed
+          : _hovered
+              ? neu.insetSurface
+              : neu.transparent,
       NeuButtonTone.neutral =>
         _hovered && !_pressed ? neu.hoverSurface : neu.surfaceColor,
       NeuButtonTone.primary =>
@@ -1313,7 +1360,11 @@ class _NeuButtonState extends State<NeuButton> {
   }
 
   List<BoxShadow>? _resolveShadows(NeuTheme neu) {
-    if (_looksDisabled) return null;
+    if (_looksDisabled ||
+        widget.tone == NeuButtonTone.quiet ||
+        widget.size == ControlSize.small) {
+      return null;
+    }
     if (_pressed) return neu.pressedShadows;
     if (widget.tone == NeuButtonTone.primary) {
       return neu.primaryButtonShadows;
@@ -1327,7 +1378,11 @@ class _NeuButtonState extends State<NeuButton> {
     final reduced = NeuMotion.isReduced(context);
     final duration = NeuMotion.resolvePress(context);
     final curve = NeuMotion.resolvePressCurve(context);
-    final minTouch = NeuTokens.resolveMinTouchTarget(context);
+    final metric = widget.size;
+    final minTouch = metric.minHeight(context);
+    final radius = widget.radius ?? metric.radius;
+    final compact = metric == ControlSize.small;
+    final quiet = widget.tone == NeuButtonTone.quiet;
     final bg = _resolveBackground(neu);
     final gradient = _resolveGradient(neu);
     final fg = _resolveForeground(
@@ -1339,76 +1394,81 @@ class _NeuButtonState extends State<NeuButton> {
     final targetScale =
         (_pressed && _enabled && !reduced) ? NeuMotion.pressedScale : 1.0;
 
-    final content = Row(
-      mainAxisSize: widget.expanded ? MainAxisSize.max : MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: <Widget>[
-        if (widget.loading || widget.icon != null) ...<Widget>[
-          SizedBox(
-            width: 18,
-            height: 18,
-            child: AnimatedSwitcher(
-              duration: NeuMotion.resolveState(context),
-              child: widget.loading
-                  ? SizedBox(
-                      key: const ValueKey<String>('loading'),
-                      width: 15,
-                      height: 15,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        valueColor: AlwaysStoppedAnimation<Color>(fg),
-                      ),
-                    )
-                  : Icon(
-                      widget.icon,
-                      key: ValueKey<IconData?>(widget.icon),
-                      size: 17,
-                      color: fg,
-                    ),
-            ),
-          ),
-          const SizedBox(width: 6),
-        ],
-        Flexible(
-          child: Text(
-            widget.label,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.labelLarge?.copyWith(color: fg),
-          ),
-        ),
-      ],
-    );
+    final content = Stack(alignment: Alignment.center, children: [
+      Opacity(
+          opacity: widget.loading ? 0 : 1,
+          child: Row(
+            mainAxisSize: widget.expanded ? MainAxisSize.max : MainAxisSize.min,
+            mainAxisAlignment: widget.flushEnd
+                ? MainAxisAlignment.end
+                : MainAxisAlignment.center,
+            children: [
+              if (widget.glyph != null) ...[
+                AppSvgIcon(
+                  widget.glyph!,
+                  size: compact ? 14 : 16,
+                  color: fg,
+                  strokeWidth: compact ? 1.75 : 1.65,
+                ),
+                SizedBox(width: compact ? 4 : 6),
+              ] else if (widget.icon != null) ...[
+                Icon(widget.icon, size: compact ? 14 : 16, color: fg),
+                SizedBox(width: compact ? 4 : 6),
+              ],
+              Flexible(
+                  child: Text(widget.label,
+                      textAlign:
+                          widget.flushEnd ? TextAlign.end : TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          fontSize: metric.fontSize, color: fg, height: 1.3))),
+            ],
+          )),
+      if (widget.loading)
+        Positioned.fill(
+            child: Center(
+                child: SizedBox.square(
+                    dimension: compact ? 13 : 16,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 1.6, color: fg)))),
+    ]);
 
     final decoratedButton = AnimatedContainer(
       key: ValueKey<String>('${neu.skinId}:${neu.brightness.name}'),
       duration: duration,
       curve: curve,
       constraints: BoxConstraints(
-        minWidth: minTouch,
+        minWidth: widget.flushEnd ? 0 : minTouch,
         minHeight: minTouch,
       ),
-      padding: const EdgeInsets.symmetric(
-        horizontal: 16,
-        vertical: 10,
-      ),
+      padding: quiet
+          ? EdgeInsets.fromLTRB(6, 3, widget.flushEnd ? 0 : 6, 3)
+          : metric.padding,
       decoration: BoxDecoration(
         color: gradient == null ? bg : null,
         gradient: gradient,
-        borderRadius: BorderRadius.all(Radius.circular(widget.radius)),
-        // Focus is visible for every tone: keyboard users could not tell where
-        // they were because only NeuCard painted a ring.
-        border: _focused && _enabled
-            ? Border.all(color: neu.accent.withValues(alpha: 0.75), width: 2.0)
-            : (widget.disabledLook
-                ? Border.all(color: neu.disabledDarkBorder, width: 1.0)
-                : (widget.tone == NeuButtonTone.neutral || !_enabled
-                    ? Border.all(
-                        color: _hovered && _enabled
-                            ? neu.controlOutline
-                            : neu.hairlineBorder,
-                        width: 1.0,
-                      )
-                    : null)),
+        borderRadius: BorderRadius.circular(radius),
+        // Reserve the same stroke in every state to avoid text jitter.
+        // Ultra-light custom skins (e.g. 霜白) keep a 1px outline on primary buttons
+        // so the button never melts into the white card surface.
+        border: Border.all(
+            width: widget.flushEnd && !(_focused && _enabled) ? 0 : 1,
+            color: _focused && _enabled
+                ? neu.accent
+                : widget.disabledLook
+                    ? neu.disabledDarkBorder
+                    : quiet
+                        ? neu.transparent
+                        : widget.tone == NeuButtonTone.neutral || !_enabled
+                            ? _hovered && _enabled
+                                ? neu.controlOutline
+                                : neu.hairlineBorder
+                            : widget.tone == NeuButtonTone.primary &&
+                                    bg != null &&
+                                    contrastRatio(bg, neu.surface) < 1.5
+                                ? neu.controlOutline
+                                : neu.transparent),
         boxShadow: _resolveShadows(neu),
       ),
       child: content,
@@ -1421,6 +1481,7 @@ class _NeuButtonState extends State<NeuButton> {
         label: widget.semanticLabel ?? widget.label,
         child: Focus(
           focusNode: _focusNode,
+          autofocus: widget.autofocus,
           canRequestFocus: _enabled,
           onKeyEvent: _handleKey,
           child: MouseRegion(
@@ -1450,7 +1511,11 @@ class _NeuButtonState extends State<NeuButton> {
                 tween: Tween<double>(end: targetScale),
                 duration: duration,
                 curve: curve,
-                child: decoratedButton,
+                child: LightSurface(
+                    radius: radius,
+                    inverse: widget.tone == NeuButtonTone.primary,
+                    enabled: _enabled && !widget.disabledLook,
+                    child: decoratedButton),
                 builder: (context, scale, child) {
                   return Transform.scale(
                     scale: scale,
@@ -1546,21 +1611,60 @@ class _NeuSwitchState extends State<NeuSwitch> {
     final thumbScale =
         (_pressed && _enabled && !reduced) ? NeuMotion.pressedScale : 1.0;
 
+    final trackHeight =
+        MediaQuery.sizeOf(context).width < NeuTokens.breakpointWide
+            ? 26.0
+            : 21.0;
+    // 暗色默认皮肤下开启态使用高对比浅石色轨道配深墨色滑块，避免灰上加灰难以分辨开关状态；
+    // 全皮肤按轨道末端色动态选取滑块前景色，确保浅色系/渐变至纯白的自定义皮肤滑块同样 ≥4.5:1 可见。
+    final activeTrackColor = neu.isDark && neu.skinId == defaultSkinId
+        ? const Color(0xFFE6E6E2)
+        : neu.accent;
+    final activeTrackEndColor = neu.isDark && neu.skinId == defaultSkinId
+        ? const Color(0xFFD6D6D1)
+        : neu.accentLight;
+    final offTrackColor = neu.isDark
+        ? neu.switchTrackOff
+        : ensureVisibleLine(neu.canvas, neu.surface, neu.switchTrackOff);
+    final effectiveTrackSample = !_enabled
+        ? neu.switchTrackDisabled
+        : (widget.value ? activeTrackEndColor : offTrackColor);
+    final thumbColor = pickContrastInk(effectiveTrackSample);
+
     final switchTrack = AnimatedContainer(
       key: ValueKey<String>('${neu.skinId}:${neu.brightness.name}'),
       duration: stateDuration,
       curve: stateCurve,
-      width: 48,
-      height: 28,
+      width: trackHeight * 1.7,
+      height: trackHeight,
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: !_enabled
             ? neu.switchTrackDisabled
-            : (widget.value ? null : neu.switchTrackOff),
-        gradient: _enabled && widget.value ? neu.primaryGradient : null,
+            : (widget.value ? null : offTrackColor),
+        gradient: _enabled && widget.value
+            ? LinearGradient(
+                colors: <Color>[activeTrackColor, activeTrackEndColor],
+              )
+            : null,
         borderRadius: const BorderRadius.all(Radius.circular(NeuRadius.pill)),
-        border: _focused && _enabled
-            ? Border.all(color: neu.accent.withValues(alpha: 0.75), width: 2)
+        border: Border.all(
+          color: widget.value && _enabled
+              ? (contrastRatio(activeTrackColor, neu.surface) < 1.5
+                  ? neu.controlOutline
+                  : Colors.transparent)
+              : neu.hairlineBorder,
+          width: 1,
+        ),
+        // 焦点环采用外扩 BoxShadow，避免切换边框粗细挤压 15px 滑块。
+        boxShadow: _focused && _enabled
+            ? <BoxShadow>[
+                BoxShadow(
+                  color: neu.accent.withValues(alpha: 0.72),
+                  spreadRadius: 2,
+                  blurRadius: 0,
+                ),
+              ]
             : null,
       ),
       child: AnimatedAlign(
@@ -1578,10 +1682,10 @@ class _NeuSwitchState extends State<NeuSwitch> {
             );
           },
           child: Container(
-            width: 22,
-            height: 22,
+            width: trackHeight - 8,
+            height: trackHeight - 8,
             decoration: BoxDecoration(
-              color: pickContrastInk(neu.switchTrackOff),
+              color: thumbColor,
               shape: BoxShape.circle,
               boxShadow: neu.controlShadows,
             ),
@@ -1681,7 +1785,7 @@ class NeuSegment<T> {
   final String? semanticLabel;
 }
 
-/// 分段切换器（设计稿设备页/快照页同款：选中态蓝渐变胶囊白字 + 冰蓝凹陷底槽）。
+/// 分段切换器：在少量互斥视图或选项间就地切换，选中滑块使用主题强调色与对比前景色。
 class NeuSegmentedControl<T> extends StatefulWidget {
   const NeuSegmentedControl({
     super.key,
@@ -1796,15 +1900,27 @@ class _NeuSegmentedControlState<T> extends State<NeuSegmentedControl<T>> {
               ),
               border: Border.all(
                 color: _focused && widget.enabled
-                    ? neu.accent.withValues(alpha: 0.75)
+                    ? neu.accent.withValues(alpha: 0.85)
                     : neu.hairlineBorder,
-                width: _focused ? 2.0 : 1.0,
+                width: 1.0,
               ),
+              boxShadow: _focused && widget.enabled
+                  ? <BoxShadow>[
+                      BoxShadow(
+                        color: neu.accent.withValues(alpha: 0.28),
+                        spreadRadius: 1.5,
+                        blurRadius: 0,
+                      ),
+                    ]
+                  : null,
             ),
-            child: SizedBox(
-              height: 38,
-              child: Stack(
-                children: <Widget>[
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: ControlSize.medium.minHeight(context) - 8,
+              ),
+              child: IntrinsicHeight(
+                child: Stack(
+                  children: <Widget>[
                   Positioned.fill(
                     child: AnimatedAlign(
                       alignment: _thumbAlignment(),
@@ -1821,7 +1937,7 @@ class _NeuSegmentedControlState<T> extends State<NeuSegmentedControl<T>> {
                             ),
                             boxShadow: <BoxShadow>[
                               BoxShadow(
-                                color: neu.accent.withValues(alpha: 0.28),
+                                color: neu.accent.withValues(alpha: 0.07),
                                 offset: Offset(0, 3),
                                 blurRadius: 8,
                               ),
@@ -1881,7 +1997,8 @@ class _NeuSegmentedControlState<T> extends State<NeuSegmentedControl<T>> {
                         ),
                     ],
                   ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -1891,7 +2008,109 @@ class _NeuSegmentedControlState<T> extends State<NeuSegmentedControl<T>> {
   }
 }
 
-/// 凹陷输入框（冰蓝槽 `#EEF3FA` + 聚焦科技蓝描边）。
+/// A shared shell keeps text baselines, padding, focus and validation
+/// consistent between text input and selection controls.
+class _FormControl extends StatefulWidget {
+  const _FormControl(
+      {required this.size,
+      required this.enabled,
+      required this.child,
+      this.label,
+      this.error,
+      this.leading,
+      this.onTap});
+  final ControlSize size;
+  final bool enabled;
+  final String? label, error;
+  final Widget child;
+  final IconData? leading;
+  final VoidCallback? onTap;
+  @override
+  State<_FormControl> createState() => _FormControlState();
+}
+
+class _FormControlState extends State<_FormControl> {
+  bool focused = false, hover = false;
+  @override
+  Widget build(BuildContext context) {
+    final n = NeuTheme.of(context);
+    final m = widget.size;
+    final text = Theme.of(context).textTheme;
+    final invalid = widget.error?.isNotEmpty == true;
+    final edge = invalid
+        ? n.danger
+        : focused
+            ? n.accent
+            : hover
+                ? n.controlOutline
+                : n.hairlineBorder;
+    return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (widget.label != null) ...[
+            Text(widget.label!,
+                style: text.labelMedium
+                    ?.copyWith(fontSize: 12.5, color: n.textPrimary)),
+            const SizedBox(height: WorkspaceSpacing.labelGap),
+          ],
+          Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onFocusChange: (v) => setState(() => focused = v),
+            child: MouseRegion(
+              onEnter: (_) => setState(() => hover = widget.enabled),
+              onExit: (_) => setState(() => hover = false),
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: widget.enabled ? widget.onTap : null,
+                child: AnimatedContainer(
+                  duration: NeuMotion.isReduced(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 120),
+                  constraints: BoxConstraints(minHeight: m.minHeight(context)),
+                  padding: EdgeInsets.symmetric(horizontal: m.inset - 2),
+                  decoration: BoxDecoration(
+                      color: !widget.enabled
+                          ? n.insetSurface
+                          : focused
+                              ? n.surface
+                              : Color.lerp(n.insetSurface, n.surface, .30),
+                      borderRadius: m.corners,
+                      border: Border.all(color: edge),
+                      boxShadow: focused
+                          ? [
+                              BoxShadow(
+                                  color: edge.withValues(alpha: .10),
+                                  blurRadius: 4,
+                                  spreadRadius: 1,
+                                  offset: const Offset(0, 1))
+                            ]
+                          : null),
+                  child: Row(children: [
+                    if (widget.leading != null) ...[
+                      Icon(widget.leading,
+                          size: 16,
+                          color: focused ? n.accent : n.textSecondary),
+                      const SizedBox(width: 8),
+                    ],
+                    Expanded(child: widget.child),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+          if (invalid) ...[
+            const SizedBox(height: 4),
+            Semantics(
+                liveRegion: true,
+                child: Text(widget.error!,
+                    style: text.bodySmall?.copyWith(color: n.danger))),
+          ],
+        ]);
+  }
+}
+
 class NeuInsetField extends StatefulWidget {
   const NeuInsetField({
     super.key,
@@ -1905,6 +2124,9 @@ class NeuInsetField extends StatefulWidget {
     this.prefixIcon,
     this.suffixWidget,
     this.enabled = true,
+    this.autofocus = false,
+    this.size = ControlSize.medium,
+    this.onChanged,
     this.onSubmitted,
   });
 
@@ -1918,6 +2140,9 @@ class NeuInsetField extends StatefulWidget {
   final IconData? prefixIcon;
   final Widget? suffixWidget;
   final bool enabled;
+  final bool autofocus;
+  final ControlSize size;
+  final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
 
   @override
@@ -1925,153 +2150,66 @@ class NeuInsetField extends StatefulWidget {
 }
 
 class _NeuInsetFieldState extends State<NeuInsetField> {
-  final FocusNode _focusNode = FocusNode(debugLabel: 'NeuInsetField');
-  bool _focused = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _focusNode.addListener(_onFocusChanged);
-  }
-
+  final _focus = FocusNode(debugLabel: 'NeuInsetField');
   @override
   void dispose() {
-    _focusNode.removeListener(_onFocusChanged);
-    _focusNode.dispose();
+    _focus.dispose();
     super.dispose();
-  }
-
-  void _onFocusChanged() {
-    if (_focusNode.hasFocus != _focused) {
-      setState(() => _focused = _focusNode.hasFocus);
-    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final neu = NeuTheme.of(context);
-    final duration = NeuMotion.resolvePress(context);
-    final curve = NeuMotion.resolvePressCurve(context);
-    final minTouch = NeuTokens.resolveMinTouchTarget(context);
-    final hasError = widget.errorText != null;
-    final borderColor =
-        hasError ? neu.danger : (_focused ? neu.accent : neu.hairlineBorder);
-
-    return RepaintBoundary(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          if (widget.label != null) ...<Widget>[
-            Text(
-              widget.label!,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: neu.textPrimary,
-                  ),
-            ),
-            const SizedBox(height: 6),
+    final n = NeuTheme.of(context);
+    return _FormControl(
+        size: widget.size,
+        label: widget.label,
+        error: widget.errorText,
+        enabled: widget.enabled,
+        leading: widget.prefixIcon,
+        onTap: () => _focus.requestFocus(),
+        child: Row(children: [
+          Expanded(
+              child: TextField(
+            controller: widget.controller,
+            focusNode: _focus,
+            autofocus: widget.autofocus,
+            enabled: widget.enabled,
+            maxLines: widget.maxLines,
+            obscureText: widget.obscureText,
+            keyboardType: widget.keyboardType,
+            onChanged: widget.onChanged,
+            onSubmitted: widget.onSubmitted,
+            cursorColor: n.accent,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                height: 1.35,
+                fontSize: widget.size.fontSize,
+                color: widget.enabled ? n.textPrimary : n.textSecondary),
+            decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                hintText: widget.hint,
+                hintMaxLines: 1,
+                hintStyle: TextStyle(
+                    color: n.textSecondary, fontSize: widget.size.fontSize),
+                contentPadding: EdgeInsets.symmetric(
+                    vertical: widget.maxLines == 1 ? 4 : 10)),
+          )),
+          if (widget.suffixWidget != null) ...[
+            const SizedBox(width: 8),
+            widget.suffixWidget!
           ],
-          AnimatedContainer(
-            duration: duration,
-            curve: curve,
-            constraints: BoxConstraints(minHeight: minTouch),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-            decoration: BoxDecoration(
-              color: _focused ? neu.surface : neu.insetColor,
-              borderRadius: const BorderRadius.all(
-                Radius.circular(NeuRadius.control),
-              ),
-              border: Border.all(
-                color: borderColor,
-                width: _focused || hasError ? 1.4 : 1.0,
-              ),
-              boxShadow: _focused
-                  ? <BoxShadow>[
-                      BoxShadow(
-                        color: neu.accent.withValues(alpha: 0.18),
-                        blurRadius: 8,
-                        spreadRadius: 0,
-                      ),
-                    ]
-                  : null,
-            ),
-            child: Row(
-              crossAxisAlignment: widget.maxLines == 1
-                  ? CrossAxisAlignment.center
-                  : CrossAxisAlignment.start,
-              children: <Widget>[
-                if (widget.prefixIcon != null) ...<Widget>[
-                  Padding(
-                    padding:
-                        EdgeInsets.only(top: widget.maxLines == 1 ? 0 : 12),
-                    child: Icon(
-                      widget.prefixIcon,
-                      size: 18,
-                      color: _focused ? neu.accent : neu.textSecondary,
-                    ),
-                  ),
-                  const SizedBox(width: NeuSpace.sm),
-                ],
-                Expanded(
-                  child: TextField(
-                    controller: widget.controller,
-                    focusNode: _focusNode,
-                    enabled: widget.enabled,
-                    obscureText: widget.obscureText,
-                    maxLines: widget.maxLines,
-                    keyboardType: widget.keyboardType,
-                    onSubmitted: widget.onSubmitted,
-                    cursorColor: neu.accent,
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          fontSize: 15,
-                          height: 1.4,
-                          color: widget.enabled
-                              ? neu.textPrimary
-                              : neu.textSecondary,
-                        ),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: widget.hint,
-                      hintStyle:
-                          Theme.of(context).textTheme.bodySmall?.copyWith(
-                                fontSize: 14.5,
-                                color: neu.textSecondary,
-                              ),
-                      contentPadding: const EdgeInsets.symmetric(vertical: 11),
-                    ),
-                  ),
-                ),
-                if (widget.suffixWidget != null) ...<Widget>[
-                  const SizedBox(width: NeuSpace.sm),
-                  widget.suffixWidget!,
-                ],
-              ],
-            ),
-          ),
-          if (hasError) ...<Widget>[
-            const SizedBox(height: NeuSpace.xs),
-            Text(
-              widget.errorText!,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodySmall
-                  ?.copyWith(color: neu.danger),
-            ),
-          ],
-        ],
-      ),
-    );
+        ]));
   }
 }
 
-/// 轻拟态容量/进度条：设计稿同款圆角蓝渐变进度条 + 冰蓝槽底。
 class NeuProgressBar extends StatelessWidget {
   const NeuProgressBar({
     super.key,
     required this.value,
     this.height = 8,
     this.fillColor,
+    this.trackColor,
+    this.active = false,
     this.showPercentage = true,
     this.semanticLabel,
   }) : assert(value >= 0.0 && value <= 1.0, 'value must be in [0.0, 1.0].');
@@ -2079,6 +2217,8 @@ class NeuProgressBar extends StatelessWidget {
   final double value;
   final double height;
   final Color? fillColor;
+  final Color? trackColor;
+  final bool active;
   final bool showPercentage;
   final String? semanticLabel;
 
@@ -2095,7 +2235,7 @@ class NeuProgressBar extends StatelessWidget {
     final track = Container(
       height: height,
       decoration: BoxDecoration(
-        color: neu.insetColor,
+        color: trackColor ?? neu.insetColor,
         borderRadius: radius,
       ),
       child: Align(
@@ -2105,12 +2245,17 @@ class NeuProgressBar extends StatelessWidget {
           curve: curve,
           widthFactor: value,
           heightFactor: 1.0,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
+          child: _TransferLight(
+            enabled: active &&
+                value > 0 &&
+                value < 1 &&
+                !NeuMotion.isReduced(context),
+            child: DecoratedBox(
+                decoration: BoxDecoration(
               color: usePrimaryGradient ? null : effectiveFill,
               gradient: usePrimaryGradient ? neu.primaryGradient : null,
               borderRadius: radius,
-            ),
+            )),
           ),
         ),
       ),
@@ -2125,10 +2270,12 @@ class NeuProgressBar extends StatelessWidget {
                 children: <Widget>[
                   Expanded(child: track),
                   const SizedBox(width: NeuSpace.sm),
-                  SizedBox(
-                    width: 40,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 40),
                     child: Text(
                       '$percent%',
+                      maxLines: 1,
+                      softWrap: false,
                       textAlign: TextAlign.right,
                       style: Theme.of(context).textTheme.labelMedium?.copyWith(
                         color: neu.textPrimary,
@@ -2160,7 +2307,7 @@ class NeuDropdownOption<T> {
   final String? subtitle;
 }
 
-/// 冰蓝槽下拉选择框。
+/// 统一下拉选择框，与 NeuInsetField 共用表单外壳、高度档位与焦点/报错反馈。
 class NeuDropdown<T> extends StatelessWidget {
   const NeuDropdown({
     super.key,
@@ -2171,6 +2318,7 @@ class NeuDropdown<T> extends StatelessWidget {
     this.emptyHint = '暂无可选项',
     this.prefixIcon,
     this.enabled = true,
+    this.size = ControlSize.medium,
   });
 
   final List<NeuDropdownOption<T>> options;
@@ -2180,133 +2328,66 @@ class NeuDropdown<T> extends StatelessWidget {
   final String emptyHint;
   final IconData? prefixIcon;
   final bool enabled;
+  final ControlSize size;
 
   @override
   Widget build(BuildContext context) {
-    final neu = NeuTheme.of(context);
-    final minTouch = NeuTokens.resolveMinTouchTarget(context);
-    final isEmpty = options.isEmpty;
-    final canSelect = enabled && !isEmpty && onChanged != null;
-    final hasMatch = options.any((o) => o.value == value);
-    final effectiveValue = hasMatch ? value : null;
-
-    return RepaintBoundary(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          if (label != null) ...<Widget>[
-            Text(
-              label!,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: neu.textPrimary,
-                  ),
-            ),
-            const SizedBox(height: 6),
+    final n = NeuTheme.of(context);
+    final canSelect = enabled && onChanged != null && options.isNotEmpty;
+    final current = options.any((o) => o.value == value) ? value : null;
+    final style = Theme.of(context).textTheme.bodyMedium?.copyWith(
+        fontSize: size.fontSize,
+        color: canSelect ? n.textPrimary : n.textSecondary,
+        height: 1.35);
+    return _FormControl(
+        size: size,
+        enabled: canSelect,
+        label: label,
+        leading: prefixIcon,
+        child: DropdownButtonHideUnderline(
+            child: DropdownButton<T>(
+          value: current,
+          isExpanded: true,
+          isDense: true,
+          alignment: AlignmentDirectional.centerStart,
+          dropdownColor: n.surface,
+          borderRadius: size.corners,
+          menuMaxHeight: 360,
+          icon: Icon(Icons.keyboard_arrow_down_rounded,
+              size: 18, color: n.textSecondary),
+          hint: Text(emptyHint,
+              maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
+          style: style,
+          onChanged: canSelect ? onChanged : null,
+          items: [
+            for (final opt in options)
+              DropdownMenuItem<T>(
+                  value: opt.value,
+                  child: Text(
+                      opt.subtitle == null
+                          ? opt.label
+                          : '${opt.label} (${opt.subtitle})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis))
           ],
-          Container(
-            constraints: BoxConstraints(minHeight: minTouch),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-            decoration: BoxDecoration(
-              color: neu.insetColor,
-              borderRadius: const BorderRadius.all(
-                Radius.circular(NeuRadius.control),
-              ),
-              border: Border.all(
-                color: neu.hairlineBorder,
-                width: 1.0,
-              ),
-            ),
-            child: Row(
-              children: <Widget>[
-                if (prefixIcon != null) ...<Widget>[
-                  Icon(prefixIcon, size: 18, color: neu.textSecondary),
-                  const SizedBox(width: NeuSpace.sm),
-                ],
-                Expanded(
-                  child: isEmpty
-                      ? Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 11),
-                          child: Text(
-                            emptyHint,
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodyMedium
-                                ?.copyWith(
-                                  fontSize: 14.5,
-                                  color: neu.textSecondary,
-                                ),
-                          ),
-                        )
-                      : DropdownButtonHideUnderline(
-                          child: DropdownButton<T>(
-                            value: effectiveValue,
-                            isExpanded: true,
-                            dropdownColor: neu.surface,
-                            borderRadius: const BorderRadius.all(
-                              Radius.circular(NeuRadius.control),
-                            ),
-                            icon: Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              color: canSelect
-                                  ? neu.textPrimary
-                                  : neu.textSecondary,
-                            ),
-                            hint: Text(
-                              emptyHint,
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodyMedium
-                                  ?.copyWith(
-                                    fontSize: 14.5,
-                                    color: neu.textSecondary,
-                                  ),
-                            ),
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodyMedium
-                                ?.copyWith(
-                                  fontSize: 14.5,
-                                  color: neu.textPrimary,
-                                ),
-                            onChanged: canSelect ? onChanged : null,
-                            items: <DropdownMenuItem<T>>[
-                              for (final opt in options)
-                                DropdownMenuItem<T>(
-                                  value: opt.value,
-                                  child: Text(
-                                    opt.subtitle == null
-                                        ? opt.label
-                                        : '${opt.label} (${opt.subtitle})',
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
+        )));
   }
 }
 
-/// 统一轻拟态圆角图标徽章。
 class NeuIconBadge extends StatelessWidget {
   const NeuIconBadge({
     super.key,
-    required this.icon,
+    this.icon,
+    this.glyph,
     this.color,
     this.backgroundColor,
     this.size = 40,
     this.iconSize = 20,
     this.radius = NeuRadius.control,
-  });
+  }) : assert(icon != null || glyph != null, 'Provide icon or glyph.');
 
-  final IconData icon;
+  final IconData? icon;
+  final AppIconGlyph? glyph;
   final Color? color;
   final Color? backgroundColor;
   final double size;
@@ -2316,6 +2397,7 @@ class NeuIconBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
+    final fg = color ?? neu.accent;
     return Container(
       width: size,
       height: size,
@@ -2323,7 +2405,11 @@ class NeuIconBadge extends StatelessWidget {
         color: backgroundColor ?? neu.accentSoft,
         borderRadius: BorderRadius.all(Radius.circular(radius)),
       ),
-      child: Icon(icon, size: iconSize, color: color ?? neu.accent),
+      child: Center(
+        child: glyph != null
+            ? AppSvgIcon(glyph!, size: iconSize, color: fg)
+            : Icon(icon, size: iconSize, color: fg),
+      ),
     );
   }
 }
@@ -2336,6 +2422,7 @@ class NeuDialog extends StatelessWidget {
     required this.child,
     this.subtitle,
     this.maxWidth = 460,
+    this.showCloseButton = true,
     this.actions = const <Widget>[],
   });
 
@@ -2343,73 +2430,97 @@ class NeuDialog extends StatelessWidget {
   final String? subtitle;
   final Widget child;
   final double maxWidth;
+  final bool showCloseButton;
   final List<Widget> actions;
 
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
-    final viewHeight = MediaQuery.sizeOf(context).height;
     final neu = NeuTheme.of(context);
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: maxWidth,
-          maxHeight: viewHeight * 0.88,
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          child: Material(
-            color: neu.transparent,
-            child: NeuCard(
-              padding: const EdgeInsets.all(20),
-              child: SingleChildScrollView(
+    final compact = MediaQuery.sizeOf(context).width < 500;
+    final pad = compact ? 16.0 : 24.0;
+    return SafeArea(
+      child: AnimatedPadding(
+        duration: NeuMotion.resolveState(context),
+        padding:
+            EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: Center(
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+                horizontal: compact ? 12 : 24, vertical: 18),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: maxWidth,
+                maxHeight: MediaQuery.sizeOf(context).height * .9,
+              ),
+              child: Material(
+                color: neu.surface,
+                surfaceTintColor: Colors.transparent,
+                clipBehavior: Clip.antiAlias,
+                elevation: 0,
+                shadowColor: Colors.black26,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: BorderSide(color: neu.hairlineBorder),
+                ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(pad, 12, 10, 12),
+                      child: Row(children: [
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(
-                                title,
+                            child: Text(title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
                                 style: textTheme.titleMedium?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              if (subtitle != null && subtitle!.isNotEmpty) ...[
-                                const SizedBox(height: 2),
-                                Text(subtitle!, style: textTheme.bodySmall),
-                              ],
-                            ],
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 17))),
+                        if (showCloseButton)
+                          IconButton(
+                            tooltip: '关闭',
+                            onPressed: () => Navigator.of(context).maybePop(),
+                            icon: Icon(
+                              Icons.close_rounded,
+                              size: 18,
+                              color: neu.textSecondary,
+                            ),
                           ),
-                        ),
-                        IconButton(
-                          onPressed: () => Navigator.of(context).pop(),
-                          tooltip: '关闭',
-                          icon: Icon(
-                            Icons.close_rounded,
-                            size: 18,
-                            color: neu.textSecondary,
-                          ),
-                        ),
-                      ],
+                      ]),
                     ),
-                    const SizedBox(height: 14),
-                    child,
-                    if (actions.isNotEmpty) ...<Widget>[
-                      const SizedBox(height: 18),
-                      Wrap(
-                        alignment: WrapAlignment.end,
-                        spacing: 10,
-                        runSpacing: 8,
-                        children: actions,
+                    Divider(height: 1, color: neu.dividerSubtle),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        padding: EdgeInsets.all(pad),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (subtitle != null && subtitle!.isNotEmpty) ...[
+                              Text(subtitle!, style: textTheme.bodySmall),
+                              const SizedBox(height: 16),
+                            ],
+                            child,
+                          ],
+                        ),
                       ),
-                    ],
+                    ),
+                    if (actions.isNotEmpty)
+                      Container(
+                        padding:
+                            EdgeInsets.symmetric(horizontal: pad, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: neu.chromeSurface,
+                          border:
+                              Border(top: BorderSide(color: neu.dividerSubtle)),
+                        ),
+                        child: Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 10,
+                            runSpacing: 8,
+                            children: actions),
+                      ),
                   ],
                 ),
               ),
@@ -2500,13 +2611,15 @@ class NeuKeyValueRow extends StatelessWidget {
 class NeuEmptyState extends StatelessWidget {
   const NeuEmptyState({
     super.key,
-    required this.icon,
+    this.icon,
+    this.glyph,
     required this.title,
     required this.subtitle,
     this.action,
-  });
+  }) : assert(icon != null || glyph != null, 'Provide icon or glyph.');
 
-  final IconData icon;
+  final IconData? icon;
+  final AppIconGlyph? glyph;
   final String title;
   final String subtitle;
   final Widget? action;
@@ -2515,49 +2628,16 @@ class NeuEmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     final neu = NeuTheme.of(context);
-    final ringAlpha = neu.isDark ? 0.08 : 0.075;
-    return NeuCard(
-      inset: true,
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 34),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          SizedBox(
-            width: 86,
-            height: 86,
-            child: Stack(
-              alignment: Alignment.center,
-              children: <Widget>[
-                Container(
-                  width: 86,
-                  height: 86,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: neu.accent.withValues(alpha: ringAlpha),
-                    ),
-                  ),
-                ),
-                Container(
-                  width: 66,
-                  height: 66,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: neu.accent.withValues(alpha: ringAlpha * 1.6),
-                    ),
-                  ),
-                ),
-                NeuIconBadge(
-                  icon: icon,
-                  size: 46,
-                  iconSize: 22,
-                  radius: NeuRadius.pill,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
+          if (glyph != null)
+            AppSvgIcon(glyph!, size: 32, color: neu.textSecondary)
+          else
+            Icon(icon, size: 32, color: neu.textSecondary),
+          const SizedBox(height: 14),
           Text(
             title,
             style: textTheme.titleSmall,
@@ -2625,37 +2705,56 @@ class NeuPageHeader extends StatelessWidget {
     final hasLeft = (title != null && title!.isNotEmpty) ||
         (subtitle != null && subtitle!.isNotEmpty) ||
         meta != null;
+    final compact = MediaQuery.sizeOf(context).width < 520;
+
+    final leftColumn = hasLeft
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (title != null && title!.isNotEmpty)
+                Text(
+                  title!,
+                  style: textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
+                if (title != null && title!.isNotEmpty)
+                  const SizedBox(height: 4),
+                Text(subtitle!, style: textTheme.bodySmall),
+              ],
+              if (meta != null) ...<Widget>[
+                if ((title != null && title!.isNotEmpty) ||
+                    (subtitle != null && subtitle!.isNotEmpty))
+                  const SizedBox(height: 6),
+                meta!,
+              ],
+            ],
+          )
+        : null;
+
+    if (compact && actions.length > 1 && leftColumn != null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          leftColumn,
+          const SizedBox(height: NeuSpace.sm),
+          Wrap(
+            spacing: NeuSpace.sm,
+            runSpacing: NeuSpace.sm,
+            children: actions,
+          ),
+        ],
+      );
+    }
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
-        if (hasLeft)
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                if (title != null && title!.isNotEmpty)
-                  Text(
-                    title!,
-                    style: textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
-                  if (title != null && title!.isNotEmpty)
-                    const SizedBox(height: 4),
-                  Text(subtitle!, style: textTheme.bodySmall),
-                ],
-                if (meta != null) ...<Widget>[
-                  if ((title != null && title!.isNotEmpty) ||
-                      (subtitle != null && subtitle!.isNotEmpty))
-                    const SizedBox(height: 6),
-                  meta!,
-                ],
-              ],
-            ),
-          )
+        if (leftColumn != null)
+          Expanded(child: leftColumn)
         else
           const Spacer(),
         if (actions.isNotEmpty) ...<Widget>[
@@ -2690,11 +2789,17 @@ class _NeuSkeletonCardState extends State<NeuSkeletonCard> {
   bool _bright = false;
 
   @override
-  void initState() {
-    super.initState();
-    _pulseTimer = Timer.periodic(NeuMotion.skeletonPeriod, (_) {
-      if (mounted) setState(() => _bright = !_bright);
-    });
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduced = NeuMotion.isReduced(context);
+    if (reduced) {
+      _pulseTimer?.cancel();
+      _pulseTimer = null;
+    } else {
+      _pulseTimer ??= Timer.periodic(NeuMotion.skeletonPeriod, (_) {
+        if (mounted) setState(() => _bright = !_bright);
+      });
+    }
   }
 
   @override
@@ -2726,61 +2831,312 @@ class _NeuSkeletonCardState extends State<NeuSkeletonCard> {
       );
     }
 
-    return AnimatedOpacity(
-      opacity: reduced ? 0.85 : (_bright ? 0.92 : 0.52),
-      duration: duration,
-      curve: NeuMotion.skeletonCurve,
-      child: Container(
-        padding: EdgeInsets.all(widget.compact ? 14 : 18),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: <Color>[fill, highlight],
-          ),
-          borderRadius: const BorderRadius.all(Radius.circular(NeuRadius.card)),
-          border: Border.all(
-            color: neu.hairlineBorder.withValues(alpha: 0.7),
-            width: 1,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            for (var i = 0; i < widget.rows; i++) ...<Widget>[
-              if (i > 0) SizedBox(height: widget.compact ? 12 : 16),
-              Row(
-                children: <Widget>[
-                  Container(
-                    width: widget.compact ? 34 : 40,
-                    height: widget.compact ? 34 : 40,
-                    decoration: BoxDecoration(
-                      color: highlight,
-                      borderRadius: const BorderRadius.all(
-                        Radius.circular(NeuRadius.control),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        bar(height: 13, width: i.isEven ? 156 : 124),
-                        const SizedBox(height: 8),
-                        bar(height: 10, width: i.isEven ? 240 : 188),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  bar(height: 22, width: 58),
-                ],
+    return Semantics(
+      label: '正在加载',
+      child: ExcludeSemantics(
+        child: AnimatedOpacity(
+          opacity: reduced ? 0.85 : (_bright ? 0.92 : 0.52),
+          duration: duration,
+          curve: NeuMotion.skeletonCurve,
+          child: Container(
+            padding: EdgeInsets.all(widget.compact ? 14 : 18),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: <Color>[fill, highlight],
               ),
-            ],
-          ],
+              borderRadius:
+                  const BorderRadius.all(Radius.circular(NeuRadius.card)),
+              border: Border.all(
+                color: neu.hairlineBorder.withValues(alpha: 0.7),
+                width: 1,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                for (var i = 0; i < widget.rows; i++) ...<Widget>[
+                  if (i > 0) SizedBox(height: widget.compact ? 12 : 16),
+                  Row(
+                    children: <Widget>[
+                      Container(
+                        width: widget.compact ? 34 : 40,
+                        height: widget.compact ? 34 : 40,
+                        decoration: BoxDecoration(
+                          color: highlight,
+                          borderRadius: const BorderRadius.all(
+                            Radius.circular(NeuRadius.control),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            bar(height: 13, width: i.isEven ? 156 : 124),
+                            const SizedBox(height: 8),
+                            bar(height: 10, width: i.isEven ? 240 : 188),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      bar(height: 22, width: 58),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );
   }
+}
+
+/// Local pointer illumination. Repaint the highlight without rebuilding the
+/// contents or changing the hit-test area. No animation runs while idle.
+class LightSurface extends StatefulWidget {
+  const LightSurface(
+      {super.key,
+      required this.child,
+      this.radius = 10,
+      this.inverse = false,
+      this.enabled = true});
+  final Widget child;
+  final double radius;
+  final bool inverse, enabled;
+  @override
+  State<LightSurface> createState() => _LightSurfaceState();
+}
+
+class _LightSurfaceState extends State<LightSurface>
+    with SingleTickerProviderStateMixin {
+  final _point = ValueNotifier<Offset>(Offset.zero);
+  late final _presence = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 145),
+      reverseDuration: const Duration(milliseconds: 200));
+  @override
+  void dispose() {
+    _presence.dispose();
+    _point.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled || NeuMotion.isReduced(context)) return widget.child;
+    return MouseRegion(
+      onEnter: (event) {
+        _point.value = event.localPosition;
+        _presence.forward();
+      },
+      onHover: (event) => _point.value = event.localPosition,
+      onExit: (_) => _presence.reverse(),
+      child: Listener(
+          onPointerDown: (event) {
+            _point.value = event.localPosition;
+            _presence.forward();
+          },
+          onPointerUp: (event) => _presence.reverse(),
+          onPointerCancel: (_) => _presence.reverse(),
+          child: RepaintBoundary(
+              child: CustomPaint(
+                  foregroundPainter: _LightPainter(
+                      _point,
+                      _presence,
+                      NeuTheme.of(context).isDark != widget.inverse,
+                      widget.radius),
+                  child: widget.child))),
+    );
+  }
+}
+
+/// Surface and rim share the same local light source. Pointer movement
+/// repaints this control only; no continuous timer runs at rest.
+class _LightPainter extends CustomPainter {
+  _LightPainter(this.point, this.presence, this.dark, this.radius)
+      : super(repaint: Listenable.merge([point, presence]));
+  final ValueNotifier<Offset> point;
+  final Animation<double> presence;
+  final bool dark;
+  final double radius;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final t = presence.value;
+    if (size.isEmpty || t <= 0) return;
+    final plane =
+        RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(radius));
+    final tint = dark ? Colors.white : Colors.black;
+    final p = point.value;
+    final reach = (size.width * .64).clamp(48.0, 260.0);
+    final fill = RadialGradient(colors: [
+      tint.withValues(alpha: t * (dark ? .10 : .043)),
+      tint.withValues(alpha: 0)
+    ]);
+    canvas.drawRRect(
+        plane,
+        Paint()
+          ..shader =
+              fill.createShader(Rect.fromCircle(center: p, radius: reach)));
+    final rim = RadialGradient(colors: [
+      tint.withValues(alpha: t * (dark ? .46 : .22)),
+      tint.withValues(alpha: 0)
+    ]);
+    canvas.drawRRect(
+        plane.deflate(.5),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..shader = rim
+              .createShader(Rect.fromCircle(center: p, radius: reach * .85)));
+  }
+
+  @override
+  bool shouldRepaint(_LightPainter old) =>
+      old.dark != dark || old.radius != radius || old.point != point;
+}
+
+class _TransferLight extends StatefulWidget {
+  const _TransferLight({required this.enabled, required this.child});
+  final bool enabled;
+  final Widget child;
+  @override
+  State<_TransferLight> createState() => _TransferLightState();
+}
+
+class _TransferLightState extends State<_TransferLight>
+    with SingleTickerProviderStateMixin {
+  late final _ticker = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1650));
+  @override
+  void initState() {
+    super.initState();
+    if (widget.enabled) _ticker.repeat();
+  }
+
+  @override
+  void didUpdateWidget(_TransferLight old) {
+    super.didUpdateWidget(old);
+    if (old.enabled != widget.enabled) {
+      if (widget.enabled) {
+        _ticker.repeat();
+      } else {
+        _ticker.stop();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) return widget.child;
+    final neu = NeuTheme.of(context);
+    final shine = neu.isDark
+        ? Colors.white.withValues(alpha: 0.24)
+        : Colors.white.withValues(alpha: 0.60);
+    return AnimatedBuilder(
+        animation: _ticker,
+        child: widget.child,
+        builder: (ctx, child) {
+          final x = _ticker.value * 3 - 1.5;
+          return DecoratedBox(
+              position: DecorationPosition.foreground,
+              decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(30),
+                  gradient: LinearGradient(
+                      begin: Alignment(x - .4, 0),
+                      end: Alignment(x + .4, 0),
+                      colors: [
+                        shine.withValues(alpha: 0),
+                        shine,
+                        shine.withValues(alpha: 0)
+                      ])),
+              child: child);
+        });
+  }
+}
+
+/// 侧滑对象检查器（Inspector Drawer）。
+/// 默认规则：桌面宽屏右缘固定宽度 `width`（448px），保留左侧列表滚动位置与上下文；
+/// 这里为何偏离：窄屏与手机（< breakpointWide 或宽度不足）继续锁死 448px 会导致水平溢出并挤压正文；
+/// 只在什么条件生效：视口宽度 < NeuTokens.breakpointWide 时铺满全屏宽并收窄内边距至 16px，宽屏按 min(width, viewportWidth) 钳制；
+/// 怎样确认没有误伤：在 360px/390px 手机及 1360px 桌面实测设备详情、存储池详情、备份规则与备份位置抽屉均零溢出。
+Future<T?> showInspector<T>(
+    BuildContext context, String title, WidgetBuilder content,
+    {double width = 448, bool scroll = true}) {
+  final neu = NeuTheme.of(context);
+  final duration = NeuMotion.resolveState(context);
+  final curve = NeuMotion.resolveSheetCurve(context);
+  return showGeneralDialog<T>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '关闭详情',
+      barrierColor: Colors.black.withValues(alpha: neu.isDark ? .42 : .15),
+      transitionDuration: duration,
+      transitionBuilder: (_, a, __, child) => SlideTransition(
+          position: Tween(begin: const Offset(1, 0), end: Offset.zero)
+              .animate(CurvedAnimation(parent: a, curve: curve)),
+          child: child),
+      pageBuilder: (ctx, _, __) {
+        final n = NeuTheme.of(ctx);
+        final viewportWidth = MediaQuery.sizeOf(ctx).width;
+        final isNarrow = viewportWidth < NeuTokens.breakpointWide;
+        final drawerWidth =
+            isNarrow ? viewportWidth : math.min(width, viewportWidth);
+        final horizontalInset = isNarrow ? 16.0 : 24.0;
+        return Align(
+            alignment: Alignment.centerRight,
+            child: SizedBox(
+                width: drawerWidth,
+                child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: isNarrow
+                          ? null
+                          : Border(
+                              left: BorderSide(color: n.hairlineBorder),
+                            ),
+                      boxShadow: n.extrudedShadows,
+                    ),
+                    child: Material(
+                        color: n.surface,
+                        child: SafeArea(
+                            child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                              Padding(
+                                  padding: EdgeInsets.fromLTRB(
+                                      horizontalInset, 14, 14, 14),
+                                  child: Row(children: [
+                                    Expanded(
+                                        child: Text(title,
+                                            style: Theme.of(ctx)
+                                                .textTheme
+                                                .titleLarge,
+                                            overflow: TextOverflow.ellipsis)),
+                                    IconButton(
+                                        tooltip: '关闭详情',
+                                        onPressed: () =>
+                                            Navigator.maybePop(ctx),
+                                        icon: Icon(Icons.close_rounded,
+                                            size: 18, color: n.textSecondary))
+                                  ])),
+                              Divider(height: 1, color: n.dividerSubtle),
+                              Expanded(
+                                  child: scroll
+                                      ? SingleChildScrollView(
+                                          padding: EdgeInsets.all(
+                                              horizontalInset),
+                                          child: content(ctx))
+                                      : content(ctx)),
+                            ]))))));
+      });
 }

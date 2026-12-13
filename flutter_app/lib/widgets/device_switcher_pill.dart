@@ -42,7 +42,7 @@ class DeviceSwitcherPill extends StatelessWidget {
                 child: InkWell(
                   onTap: () => _openSwitcher(context, peers, active),
                   borderRadius:
-                      const BorderRadius.all(Radius.circular(NeuRadius.pill)),
+                      const BorderRadius.all(Radius.circular(8)),
                   child: Container(
                     constraints: BoxConstraints(
                       maxWidth: compact ? 168 : 236,
@@ -55,7 +55,7 @@ class DeviceSwitcherPill extends StatelessWidget {
                     decoration: BoxDecoration(
                       color: neu.surface,
                       borderRadius: const BorderRadius.all(
-                        Radius.circular(NeuRadius.pill),
+                        Radius.circular(8),
                       ),
                       border: Border.all(
                         color: online
@@ -177,7 +177,7 @@ class DeviceSwitcherPill extends StatelessWidget {
                     decoration: BoxDecoration(
                       color: neu.controlOutline,
                       borderRadius: const BorderRadius.all(
-                        Radius.circular(NeuRadius.pill),
+                        Radius.circular(8),
                       ),
                     ),
                   ),
@@ -186,7 +186,7 @@ class DeviceSwitcherPill extends StatelessWidget {
                 Text(
                   '切换目标设备',
                   style: Theme.of(sheetCtx).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+                        fontWeight: FontWeight.w600,
                       ),
                 ),
                 const SizedBox(height: 12),
@@ -245,7 +245,7 @@ class _DeviceListContent extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 16),
             child: Text(
-              '尚未配对任何设备，点击下方按钮即可扫码或局域网发现配对。',
+              '还没有已配对的设备，前往设备页添加。',
               style: Theme.of(context).textTheme.bodySmall,
             ),
           )
@@ -261,10 +261,10 @@ class _DeviceListContent extends StatelessWidget {
                 final isSelected = peer.deviceId == activeId;
                 final addr = peer.ip == null
                     ? peer.osType
-                    : '${peer.ip}${peer.port != null ? ':${peer.port}' : ''}';
+                    : formatEndpoint(peer.ip!, peer.port);
                 return InkWell(
                   onTap: () => onSelect(peer),
-                  borderRadius: const BorderRadius.all(Radius.circular(14)),
+                  borderRadius: const BorderRadius.all(Radius.circular(8)),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
@@ -274,7 +274,7 @@ class _DeviceListContent extends StatelessWidget {
                       color: isSelected
                           ? neu.accentSoft
                           : neu.insetSurface,
-                      borderRadius: const BorderRadius.all(Radius.circular(14)),
+                      borderRadius: const BorderRadius.all(Radius.circular(8)),
                       border: Border.all(
                         color: isSelected
                             ? neu.accent.withValues(alpha: 0.4)

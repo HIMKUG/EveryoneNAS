@@ -188,6 +188,7 @@ fn scan_source_generation_handles_complete_symlinks_and_collisions() {
         // Symlink inside directory must be skipped and recorded in blocked_reasons.
         symlink(root.join("a.txt"), root.join("sym.txt")).unwrap();
         let gen_with_sym = scan_source_generation(&root, &[]).unwrap();
+        assert!(!gen_with_sym.complete);
         assert!(gen_with_sym
             .blocked_reasons
             .iter()
@@ -319,6 +320,13 @@ fn mirror_sync_three_stage_crash_recovery_and_external_edit_protection() {
     fs::create_dir_all(&arc_root).unwrap();
 
     fs::write(src_root.join("doc.txt"), b"version-2").unwrap();
+    let source_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+    fs::File::options()
+        .write(true)
+        .open(src_root.join("doc.txt"))
+        .unwrap()
+        .set_modified(source_mtime)
+        .unwrap();
     fs::write(tgt_root.join("doc.txt"), b"version-1").unwrap();
 
     let db = Database::open_in_memory().unwrap();
@@ -395,6 +403,13 @@ fn mirror_sync_three_stage_crash_recovery_and_external_edit_protection() {
     )
     .is_err());
     assert_eq!(fs::read(tgt_root.join("doc.txt")).unwrap(), b"version-2");
+    assert_eq!(
+        fs::metadata(tgt_root.join("doc.txt"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        source_mtime
+    );
     let rec3 = recover_mirror_journal(&db, &tgt_root, &arc_root, &binding.binding_id).unwrap();
     assert_eq!(rec3.committed, 1);
     assert_eq!(rec3.conflict_blocked, 0);
@@ -465,6 +480,101 @@ fn mirror_sync_three_stage_crash_recovery_and_external_edit_protection() {
 }
 
 #[test]
+fn next_mirror_run_recovers_a_crash_and_preserves_a_later_edit() {
+    for external_edit in [false, true] {
+        let dir = TempDirGuard::new("automatic-recovery");
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let archive = dir.path().join("archive");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("note.txt"), "new").unwrap();
+        fs::write(target.join("note.txt"), "old").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let (group, rule, binding) =
+            make_rule_and_binding(SyncRuleMode::MirrorSync, &source, &target);
+        db.create_device_group(&group).unwrap();
+        db.upsert_group_sync_rule(&rule).unwrap();
+        db.upsert_rule_target_binding(&binding).unwrap();
+        let generation = scan_source_generation(&source, &[]).unwrap();
+        let run = |operation, fault| {
+            execute_mirror_sync(
+                &db,
+                &generation,
+                &target,
+                &archive,
+                &rule,
+                &binding,
+                operation,
+                fault,
+            )
+        };
+        assert!(run("crash", Some(MirrorFaultStage::AfterApplyBeforeCommit)).is_err());
+        if external_edit {
+            fs::write(target.join("note.txt"), "edited outside the app").unwrap();
+        }
+        let report = run("restart", None).unwrap();
+        assert_eq!(report.archived_versions.len(), 0);
+        if external_edit {
+            assert_eq!(report.conflict_blocked, ["note.txt"]);
+            assert_eq!(
+                fs::read_to_string(target.join("note.txt")).unwrap(),
+                "edited outside the app"
+            );
+            assert_eq!(run("retry", None).unwrap().conflict_blocked, ["note.txt"]);
+            fs::write(target.join("note.txt"), "new").unwrap();
+            assert!(run("resolved", None).unwrap().conflict_blocked.is_empty());
+        }
+        assert_eq!(fs::read_to_string(target.join("note.txt")).unwrap(), "new");
+        assert!(db.list_unfinished_mirror_journals(None).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn large_outbox_has_an_independent_queue_and_per_peer_wakeup() {
+    let dir = TempDirGuard::new("large-outbox");
+    let source = dir.path().join("文件.bin");
+    let staging = dir.path().join("outbox");
+    let db = Database::open_in_memory().unwrap();
+    let targets = ["a", "b"].map(|id| FrozenOutboxTarget {
+        device_id: id.into(),
+        device_name: id.into(),
+        endpoint_base_url: String::new(),
+        session_cookie: None,
+        channel_key: SymmetricKey::generate(),
+    });
+    let bytes = vec![77; lanvault_client::MAX_TEMP_FILE_BYTES as usize + 1];
+    fs::write(&source, &bytes).unwrap();
+    let file = enqueue_file_message(&db, &staging, "a,b", &targets, &source).unwrap();
+    fs::write(&source, "changed after send").unwrap();
+    assert_eq!(fs::read(file.file_path.as_ref().unwrap()).unwrap(), bytes);
+    assert_eq!(
+        file.file_hash_hex.unwrap(),
+        hex::encode(blake3_hash(&bytes))
+    );
+    enqueue_text_message(&db, "a", &targets[..1], "small").unwrap();
+    let pending = |channel| {
+        db.list_due_outbox_channel(i64::MAX, 10, Some(channel))
+            .unwrap()
+    };
+    assert_eq!(pending("transfer").len(), 2);
+    assert_eq!(pending("clipboard").len(), 1);
+    let report = lanvault_client::outbox::dispatch_pending_outbox(&db, |_| None, 2)
+        .await
+        .unwrap();
+    assert_eq!(report.scheduled_retry, 3);
+    assert_eq!(db.wake_peer_outbox("a").unwrap(), 2);
+    let files = pending("transfer");
+    assert!(files
+        .iter()
+        .any(|t| t.target_device_id == "a" && t.next_retry_at.is_none()));
+    assert!(files
+        .iter()
+        .any(|t| t.target_device_id == "b" && t.next_retry_at.is_some()));
+    assert_eq!(db.wake_peer_outbox("a").unwrap(), 0);
+}
+
+#[test]
 fn outbox_enqueue_partial_failure_and_retry_failed_only() {
     let dir = TempDirGuard::new("outbox");
     let staging = dir.path().join("staging");
@@ -528,12 +638,59 @@ fn outbox_enqueue_partial_failure_and_retry_failed_only() {
     // Retrying failed targets MUST reset ONLY dev-b (count == 1), leaving dev-a sent!
     let reset_count = retry_failed_outbox_message(&db, &text_msg.client_msg_id).unwrap();
     assert_eq!(reset_count, 1);
+    assert_eq!(
+        db.get_outbox_message(&text_msg.client_msg_id)
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("hello lanvault")
+    );
 
     let pending = db.list_pending_outbox_targets(i64::MAX, 100).unwrap();
+    assert!(pending.iter().all(|target| target.attempt_count == 0));
     let text_pending: Vec<&str> = pending
         .iter()
         .filter(|t| t.client_msg_id == text_msg.client_msg_id)
         .map(|t| t.target_device_id.as_str())
         .collect();
     assert_eq!(text_pending, vec!["dev-b"]);
+    let legacy_status = db
+        .update_outbox_target_status(
+            &text_msg.client_msg_id,
+            "dev-b",
+            "unknown_legacy",
+            None,
+            None,
+            1,
+            None,
+        )
+        .unwrap();
+    assert_eq!(legacy_status, "unknown_legacy");
+}
+
+#[tokio::test]
+async fn old_pending_retry_is_not_lost_beyond_ten_thousand_messages() {
+    let db = Database::open_in_memory().unwrap();
+    let target = FrozenOutboxTarget {
+        device_id: "peer".to_string(),
+        device_name: "Peer".to_string(),
+        endpoint_base_url: String::new(),
+        session_cookie: None,
+        channel_key: SymmetricKey::generate(),
+    };
+    let mut msg = enqueue_text_message(&db, "conv", &[target], "retry me").unwrap();
+    let first_id = msg.client_msg_id.clone();
+    for id in 0..10_000 {
+        msg.client_msg_id = format!("history-{id}");
+        db.enqueue_outbox_message(&msg, &[]).unwrap();
+    }
+    let report = lanvault_client::outbox::dispatch_pending_outbox(&db, |_| None, 1)
+        .await
+        .unwrap();
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.scheduled_retry, 1);
+    assert_eq!(
+        db.list_outbox_targets(&first_id).unwrap()[0].attempt_count,
+        1
+    );
 }

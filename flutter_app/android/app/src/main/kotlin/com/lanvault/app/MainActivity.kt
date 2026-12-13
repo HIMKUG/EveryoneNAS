@@ -54,17 +54,40 @@ class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingDirectoryResult: MethodChannel.Result? = null
     private var pendingFileResult: MethodChannel.Result? = null
+    private var pendingScan: MethodChannel.Result? = null
     private var pendingBatteryResult: MethodChannel.Result? = null
     private var pendingStorageResult: MethodChannel.Result? = null
     private var pendingLocationResult: MethodChannel.Result? = null
     private var pendingNotificationResult: MethodChannel.Result? = null
+
+    private var incomingChannel: MethodChannel? = null
+
+    @Suppress("DEPRECATION")
+    private fun receiveFile(intent: Intent?, callback: (String?) -> Unit) {
+        val uri = if (intent?.action == Intent.ACTION_SEND) intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) else null
+        if (uri == null || uri.scheme != "content" || checkUriPermission(uri,
+                android.os.Process.myPid(), android.os.Process.myUid(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+            callback(null)
+            return
+        }
+        backgroundExecutor.execute {
+            val file = runCatching { copyPickedUriToCachePath(uri) }.getOrNull()
+            mainHandler.post { callback(file) }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveFile(intent) { path -> if (path != null) incomingChannel?.invokeMethod("sharedFile",path) }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             KEEP_ALIVE_CHANNEL,
-        ).setMethodCallHandler(::handleKeepAliveCall)
+        ).also { incomingChannel = it }.setMethodCallHandler(::handleKeepAliveCall)
     }
 
     override fun onDestroy() {
@@ -124,6 +147,11 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == 7854) {
+            pendingScan?.success(if (resultCode == RESULT_OK) data?.getStringExtra("SCAN_RESULT") else null)
+            pendingScan = null
+            return
+        }
         if (requestCode == BATTERY_EXEMPTION_REQUEST) {
             val pending = pendingBatteryResult
             pendingBatteryResult = null
@@ -179,6 +207,28 @@ class MainActivity : FlutterActivity() {
 
     private fun handleKeepAliveCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "pendingShared" -> receiveFile(intent) { result.success(it) }
+            "scanPair" -> {
+                if (pendingScan != null) return result.error("busy","正在扫码", null)
+                pendingScan = result
+                val scanner = com.journeyapps.barcodescanner.ScanOptions()
+                    .setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                    .setPrompt("扫描对方设备上的配对二维码")
+                    .setBeepEnabled(false)
+                    .setOrientationLocked(false)
+                runCatching { startActivityForResult(scanner.createScanIntent(this), 7854) }
+                    .onFailure { pendingScan = null; result.error("scan",it.message,null) }
+            }
+            "openViewer" -> {
+                val url = call.arguments as? String
+                if (url?.startsWith("http://127.0.0.1:") != true) {
+                    result.error("viewer", "Invalid viewer URL", null)
+                    return
+                }
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    .onSuccess { result.success(null) }
+                    .onFailure { result.error("viewer", it.message, null) }
+            }
             "detectKeepAliveLevel" -> {
                 runInBackground(result) {
                     PrivilegeDetector.detect().wireValue
@@ -608,7 +658,8 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
-        val cacheFolder = File(cacheDir, "picked_files")
+        if (displayName == "." || displayName == "..") return null
+        val cacheFolder = File(cacheDir, "picked_files/${java.util.UUID.randomUUID()}")
         if (!cacheFolder.exists()) {
             cacheFolder.mkdirs()
         }

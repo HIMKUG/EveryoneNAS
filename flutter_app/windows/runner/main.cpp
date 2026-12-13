@@ -18,6 +18,15 @@ void ActivateExistingInstance() {
     existing = ::FindWindowW(nullptr, kWindowTitle);
   }
   if (existing != nullptr) {
+    const auto args = GetCommandLineArguments();
+    if (args.size() == 2 && args[0] == "--share" && args[1].size() < 32768) {
+      COPYDATASTRUCT data{};
+      data.dwData = 0x454E4153;
+      data.cbData = static_cast<DWORD>(args[1].size());
+      data.lpData = const_cast<char*>(args[1].data());
+      ::SendMessageTimeoutW(existing, WM_COPYDATA, 0,
+          reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, nullptr);
+    }
     if (::IsIconic(existing)) {
       ::ShowWindow(existing, SW_RESTORE);
     } else {

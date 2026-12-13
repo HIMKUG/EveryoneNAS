@@ -6,23 +6,26 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../bridge/lanvault_bridge.dart';
 import '../../bridge/system_env_helper.dart';
+import '../../theme/nav_icons.dart';
 import '../../theme/neu_theme.dart';
+import '../../widgets/workspace_controls.dart';
+import '../snapshots/snapshots_screen.dart';
 import '../../theme/neu_toast.dart';
 
-/// 存储页（重构版）：
-/// - 唯一重心：管理存储池与容量配额。
-/// - 彻底移除“仓库根目录路径 / 8位管理密码 / 启动停止服务”实现模型大表单，
-///   以及散落于此的“所有文件权限 / 通知权限”按钮与纯静态技术说明卡。
-/// - 本地存储服务随节点自动常驻；若未启动，点击状态胶囊即可一键拉起。
+// 存储页：管理本机存储池、配额占比、挂载卷在线态与全库完整性巡检。
+// 主任务：一眼判断各存储池剩余配额与挂载健康度，创建新池或打开池明细定位实际磁盘目录。
+// 语义边界：明确区分“已设定配额”与“物理磁盘剩余容量”；全库完整性校验明确标注覆盖全部存储池。
 class VaultScreen extends StatefulWidget {
   const VaultScreen({
     super.key,
     required this.bridge,
     this.onOpenSettings,
+    this.onOpenServiceSettings,
   });
 
   final LanVaultBridge bridge;
   final VoidCallback? onOpenSettings;
+  final VoidCallback? onOpenServiceSettings;
 
   @override
   State<VaultScreen> createState() => _VaultScreenState();
@@ -93,7 +96,7 @@ class _VaultScreenState extends State<VaultScreen> {
         await _refreshVaults(silent: true);
       } else {
         NeuToast.info(context, '请先在设置中确认本地存储目录');
-        widget.onOpenSettings?.call();
+        (widget.onOpenServiceSettings??widget.onOpenSettings)?.call();
       }
     } catch (err) {
       if (!mounted) return;
@@ -127,8 +130,9 @@ class _VaultScreenState extends State<VaultScreen> {
           builder: (context, setDialogState) {
             return NeuDialog(
               title: '新建存储池',
-              subtitle: '选择存储目录并分配空间配额',
-              maxWidth: 460,
+              subtitle: '选择保存位置和容量。使用双盘镜像时，两个目录应位于不同的物理磁盘。',
+              maxWidth: 510,
+              showCloseButton: !submitting,
               actions: <Widget>[
                 NeuButton(
                   label: '取消',
@@ -137,7 +141,7 @@ class _VaultScreenState extends State<VaultScreen> {
                 ),
                 NeuButton(
                   label: '创建存储池',
-                  icon: Icons.add_rounded,
+                  glyph: AppIconGlyph.plus,
                   tone: NeuButtonTone.primary,
                   loading: submitting,
                   onPressed: submitting
@@ -257,16 +261,29 @@ class _VaultScreenState extends State<VaultScreen> {
                       const SizedBox(width: 8),
                       NeuButton(
                         label: '选择',
-                        onPressed: () async {
-                          final picked = await widget.bridge.pickDirectory(
-                            description: '选择存储池目录',
-                          );
-                          if (dialogCtx.mounted &&
-                              picked != null &&
-                              picked.isNotEmpty) {
-                            pathController.text = picked;
-                          }
-                        },
+                        onPressed: submitting
+                            ? null
+                            : () async {
+                                try {
+                                  final picked =
+                                      await widget.bridge.pickDirectory(
+                                    description: '选择存储池目录',
+                                  );
+                                  if (dialogCtx.mounted &&
+                                      picked != null &&
+                                      picked.isNotEmpty) {
+                                    pathController.text = picked;
+                                    setDialogState(() => pathError = null);
+                                  }
+                                } catch (err) {
+                                  if (mounted) {
+                                    NeuToast.error(
+                                      this.context,
+                                      LanVaultBridge.formatUserError(err),
+                                    );
+                                  }
+                                }
+                              },
                       ),
                     ],
                   ),
@@ -277,12 +294,21 @@ class _VaultScreenState extends State<VaultScreen> {
                     hint: '100',
                     errorText: quotaError,
                     keyboardType: TextInputType.number,
-                    prefixIcon: Icons.storage_rounded,
+                    prefixIcon: Icons.data_usage_rounded,
                   ),
                   if (!Platform.isAndroid) ...<Widget>[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
+                    Text(
+                      '存储模式',
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                            fontSize: 12.5,
+                            color: NeuTheme.of(context).textPrimary,
+                          ),
+                    ),
+                    const SizedBox(height: WorkspaceSpacing.labelGap),
                     NeuSegmentedControl<PoolMode>(
-                      semanticLabel: '存储池模式',
+                      semanticLabel: '存储模式',
+                      enabled: !submitting,
                       value: poolMode,
                       onChanged: (v) => setDialogState(() => poolMode = v),
                       segments: const <NeuSegment<PoolMode>>[
@@ -315,18 +341,32 @@ class _VaultScreenState extends State<VaultScreen> {
                           const SizedBox(width: 8),
                           NeuButton(
                             label: '选择',
-                            onPressed: () async {
-                              final picked = await widget.bridge.pickDirectory(
-                                description: poolMode == PoolMode.striped
-                                    ? '选择要追加到存储池的磁盘目录'
-                                    : '选择镜像盘目录',
-                              );
-                              if (dialogCtx.mounted &&
-                                  picked != null &&
-                                  picked.isNotEmpty) {
-                                extraPathController.text = picked;
-                              }
-                            },
+                            onPressed: submitting
+                                ? null
+                                : () async {
+                                    try {
+                                      final picked =
+                                          await widget.bridge.pickDirectory(
+                                        description: poolMode == PoolMode.striped
+                                            ? '选择要追加到存储池的磁盘目录'
+                                            : '选择镜像盘目录',
+                                      );
+                                      if (dialogCtx.mounted &&
+                                          picked != null &&
+                                          picked.isNotEmpty) {
+                                        extraPathController.text = picked;
+                                        setDialogState(
+                                            () => extraPathError = null);
+                                      }
+                                    } catch (err) {
+                                      if (mounted) {
+                                        NeuToast.error(
+                                          this.context,
+                                          LanVaultBridge.formatUserError(err),
+                                        );
+                                      }
+                                    }
+                                  },
                           ),
                         ],
                       ),
@@ -363,200 +403,199 @@ class _VaultScreenState extends State<VaultScreen> {
           onRefresh: () => _refreshVaults(silent: false),
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: EdgeInsets.all(isWide ? NeuSpace.lg : NeuSpace.md),
+            padding: EdgeInsets.all(WorkspaceSpacing.page(context)),
             child: NeuPageContainer(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    if (isWide)
-                      Text(
-                        '存储',
-                        style: Theme.of(context)
-                            .textTheme
-                            .headlineSmall
-                            ?.copyWith(fontWeight: FontWeight.w800),
-                      )
-                    else
-                      Expanded(
-                        child: Text(
-                          '${SystemEnvHelper.formatBytes(totalUsed)} / ${SystemEnvHelper.formatBytes(totalQuota)}',
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: neu.textSecondary,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                        ),
-                      ),
-                    if (isWide) ...<Widget>[
-                      const SizedBox(width: 12),
-                      Semantics(
-                        button: !running,
-                        label: running ? '本地服务运行中' : '本地服务未启动，点击启用',
-                        child: Tooltip(
-                          message: running ? '本地存储服务运行中' : '点击一键启用本地存储服务',
-                          child: InkWell(
-                            onTap: running ? null : _ensureServiceRunning,
-                            borderRadius: const BorderRadius.all(
-                              Radius.circular(NeuRadius.pill),
-                            ),
-                            child: NeuStatusBadge(
-                              label: _startingService
-                                  ? '正在启动…'
-                                  : (running ? '本地服务运行中' : '未启动 · 点击启用'),
-                              tone: running
-                                  ? NeuStatusTone.healthy
-                                  : NeuStatusTone.warning,
-                              showDot: true,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Text(
-                        '${SystemEnvHelper.formatBytes(totalUsed)} / ${SystemEnvHelper.formatBytes(totalQuota)} · ${_vaults.length} 个存储池',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: neu.textSecondary,
-                              fontWeight: FontWeight.w600,
-                            ),
-                      ),
-                      const Spacer(),
-                      NeuButton(
-                        label: '刷新',
-                        icon: Icons.refresh_rounded,
-                        loading: _loading && _vaults.isNotEmpty,
-                        onPressed: () => _refreshVaults(silent: false),
-                      ),
-                      const SizedBox(width: NeuSpace.sm),
-                    ],
-                    NeuButton(
-                      label: '新建存储池',
-                      icon: Icons.add_rounded,
-                      tone: NeuButtonTone.primary,
-                      onPressed: _openCreateVaultDialog,
-                    ),
-                  ],
-                ),
-                if (!running && !isWide) ...<Widget>[
-                  const SizedBox(height: NeuSpace.md),
-                  NeuCard(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 12,
-                    ),
-                    backgroundColor: neu.folderGoldSoft,
-                    child: Row(
-                      children: <Widget>[
-                        Icon(
-                          Icons.info_outline_rounded,
-                          size: 18,
-                          color: neu.warning,
-                        ),
-                        const SizedBox(width: 10),
-                        const Expanded(
-                          child: Text('本地存储服务尚未启动'),
-                        ),
+                  NeuPageHeader(
+                    title: isWide ? '存储' : null,
+                    subtitle:
+                        isWide ? '管理本机的存储池、配额和挂载卷。' : '${_vaults.length} 个存储池',
+                    actions: [
+                      if (running && _vaults.isNotEmpty && isWide)
                         NeuButton(
-                          label: '一键启用',
-                          tone: NeuButtonTone.primary,
-                          loading: _startingService,
-                          onPressed: _ensureServiceRunning,
+                          size: ControlSize.small,
+                          glyph: AppIconGlyph.shieldCheck,
+                          label: '完整性校验',
+                          onPressed: () => showInspector<void>(
+                            context,
+                            '全库完整性校验',
+                            (ctx) => SnapshotsScreen(
+                              bridge: widget.bridge,
+                              embedded: true,
+                              section: 5,
+                            ),
+                            scroll: true,
+                          ),
                         ),
-                      ],
-                    ),
+                      if (isWide)
+                        NeuButton(
+                          size: ControlSize.small,
+                          label: '刷新',
+                          glyph: AppIconGlyph.refresh,
+                          loading: _loading,
+                          onPressed: _loading
+                              ? null
+                              : () => _refreshVaults(silent: false),
+                        ),
+                      // 当停服、空态或加载失败横幅已承接主恢复动作时，页头新建按钮降为描边防双主按钮竞争。
+                      NeuButton(
+                        label: '新建存储池',
+                        glyph: AppIconGlyph.plus,
+                        tone: (!running || (_loadError != null && _vaults.isEmpty))
+                            ? NeuButtonTone.neutral
+                            : NeuButtonTone.primary,
+                        onPressed: _openCreateVaultDialog,
+                      ),
+                    ],
                   ),
-                ],
-                const SizedBox(height: NeuSpace.md),
-                if (_loading && _vaults.isEmpty)
-                  const NeuSkeletonCard(rows: 3)
-                else if (_loadError != null && _vaults.isEmpty)
-                  NeuEmptyState(
-                    icon: Icons.cloud_off_rounded,
-                    title: '加载存储池失败',
-                    subtitle: _loadError!,
-                    action: NeuButton(
-                      label: '重试',
-                      icon: Icons.refresh_rounded,
-                      tone: NeuButtonTone.primary,
-                      onPressed: () => unawaited(_refreshVaults(silent: false)),
-                    ),
-                  )
-                else if (_vaults.isEmpty)
-                  NeuEmptyState(
-                    icon: Icons.layers_outlined,
-                    title: '还没有存储池',
-                    subtitle: '新建存储池并指定目录与容量配额，即可接收本机和其他设备的备份数据。',
-                    action: NeuButton(
-                      label: '新建存储池',
-                      icon: Icons.add_rounded,
-                      tone: NeuButtonTone.primary,
-                      onPressed: _openCreateVaultDialog,
-                    ),
-                  )
-                else ...<Widget>[
-                  if (_loadError != null) ...<Widget>[
-                    NeuCard(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 12,
-                      ),
-                      backgroundColor: neu.folderGoldSoft,
-                      child: Row(
-                        children: <Widget>[
-                          Icon(
-                            Icons.warning_amber_rounded,
-                            size: 18,
-                            color: neu.warning,
+                  if (running && _vaults.isNotEmpty && !isWide) ...[
+                    const SizedBox(height: 12),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: NeuButton(
+                        size: ControlSize.small,
+                        glyph: AppIconGlyph.shieldCheck,
+                        label: '完整性校验',
+                        onPressed: () => showInspector<void>(
+                          context,
+                          '全库完整性校验',
+                          (ctx) => SnapshotsScreen(
+                            bridge: widget.bridge,
+                            embedded: true,
+                            section: 5,
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(child: Text('刷新失败：$_loadError')),
-                          NeuButton(
-                            label: '重试',
-                            onPressed: () =>
-                                unawaited(_refreshVaults(silent: false)),
-                          ),
-                        ],
+                          scroll: true,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: NeuSpace.md),
                   ],
-                  if (isWide)
-                    LayoutBuilder(
-                      builder: (context, constraints) {
-                        final cols = constraints.maxWidth >= 960 ? 3 : 2;
-                        final cardWidth =
-                            (constraints.maxWidth - NeuSpace.md * (cols - 1)) /
-                                cols;
-                        return Wrap(
-                          spacing: NeuSpace.md,
-                          runSpacing: NeuSpace.md,
-                          children: <Widget>[
-                            for (var i = 0; i < _vaults.length; i++)
-                              SizedBox(
-                                width: cardWidth,
-                                child: NeuStaggeredFadeIn(
-                                  index: i,
-                                  child: _VaultPoolCard(vault: _vaults[i]),
+                  if (!running) ...[
+                    const SizedBox(height: 16),
+                    WorkspaceStatusBanner(
+                      tone: NeuStatusTone.warning,
+                      title: '本机存储服务尚未启动',
+                      message: '启动后才能写入备份数据或创建新的存储池。',
+                      action: NeuButton(
+                        size: ControlSize.small,
+                        label: '一键启用',
+                        tone: NeuButtonTone.primary,
+                        loading: _startingService,
+                        onPressed: _ensureServiceRunning,
+                      ),
+                    ),
+                  ],
+                  if (_vaults.isNotEmpty) ...[
+                    const SizedBox(height: 20),
+                    // 存储总览卡：集中展示全部存储池汇总配额，并清晰解释配额与物理剩余量区别。
+                    NeuCard(
+                      padding: const EdgeInsets.all(18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Text(
+                                  '已用 ${SystemEnvHelper.formatBytes(totalUsed)} / 总配额 ${SystemEnvHelper.formatBytes(totalQuota)}',
+                                  style:
+                                      Theme.of(context).textTheme.titleMedium,
                                 ),
                               ),
-                          ],
-                        );
-                      },
-                    )
-                  else
-                    Column(
-                      children: <Widget>[
-                        for (var i = 0; i < _vaults.length; i++) ...<Widget>[
-                          NeuStaggeredFadeIn(
-                            index: i,
-                            child: _VaultPoolCard(vault: _vaults[i]),
+                              NeuStatusBadge(
+                                label: '${_vaults.length} 个存储池',
+                                tone: NeuStatusTone.neutral,
+                                showDot: false,
+                              ),
+                            ],
                           ),
-                          if (i < _vaults.length - 1)
-                            const SizedBox(height: NeuSpace.md),
+                          const SizedBox(height: 10),
+                          NeuProgressBar(
+                            value: totalQuota == 0
+                                ? 0
+                                : (totalUsed / totalQuota)
+                                    .clamp(0, 1)
+                                    .toDouble(),
+                            height: 8,
+                            semanticLabel: '存储总用量',
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '此处显示各存储池设定配额的合计占用；实际物理磁盘可用空间以各挂载卷所在分区的系统余量为准。',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
                         ],
-                      ],
+                      ),
                     ),
+                  ],
+                  const SizedBox(height: 20),
+                  if (_loading && _vaults.isEmpty)
+                    const NeuSkeletonCard(rows: 3)
+                  else if (_loadError != null && _vaults.isEmpty)
+                    NeuEmptyState(
+                      icon: Icons.cloud_off_rounded,
+                      title: '加载存储池失败',
+                      subtitle: _loadError!,
+                      action: NeuButton(
+                        label: '重试',
+                        glyph: AppIconGlyph.refresh,
+                        tone: NeuButtonTone.primary,
+                        onPressed: () =>
+                            unawaited(_refreshVaults(silent: false)),
+                      ),
+                    )
+                  else if (_vaults.isEmpty)
+                    // 页头已放置唯一实心主按钮「新建存储池」，空态卡片不再叠放同名实心主按钮。
+                    NeuEmptyState(
+                      glyph: AppIconGlyph.storage,
+                      title: '还没有存储池',
+                      subtitle:
+                          '点击右上角「新建存储池」指定本机目录与容量配额，即可开始接收本机与其他设备的备份数据。',
+                    )
+                  else ...<Widget>[
+                    if (_loadError != null) ...<Widget>[
+                      WorkspaceStatusBanner(
+                        tone: NeuStatusTone.warning,
+                        message: '刷新失败：$_loadError',
+                        action: NeuButton(
+                          size: ControlSize.small,
+                          label: '重试',
+                          onPressed: () =>
+                              unawaited(_refreshVaults(silent: false)),
+                        ),
+                      ),
+                      const SizedBox(height: NeuSpace.md),
+                    ],
+                    if (isWide)
+                      NeuCard(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 4,
+                        ),
+                        child: Column(
+                          children: <Widget>[
+                            for (var i = 0; i < _vaults.length; i++) ...[
+                              _VaultPoolCard(vault: _vaults[i]),
+                              if (i < _vaults.length - 1)
+                                Divider(height: 1, color: neu.dividerSubtle),
+                            ],
+                          ],
+                        ),
+                      )
+                    else
+                      Column(
+                        children: <Widget>[
+                          for (var i = 0; i < _vaults.length; i++) ...<Widget>[
+                            NeuStaggeredFadeIn(
+                              index: i,
+                              child: _VaultPoolCard(vault: _vaults[i]),
+                            ),
+                            if (i < _vaults.length - 1)
+                              const SizedBox(height: NeuSpace.md),
+                          ],
+                        ],
+                      ),
                   ],
                 ],
               ),
@@ -595,137 +634,205 @@ class _VaultPoolCard extends StatelessWidget {
       }
     } catch (err) {
       if (context.mounted) {
-        NeuToast.error(context, '无法打开目录：$err');
+        NeuToast.error(
+          context,
+          '无法打开目录：${LanVaultBridge.formatUserError(err)}',
+        );
       }
     }
   }
 
+  // 存储池详情侧滑抽屉：展示模式、带明确标签与行内复制按钮的存储池 ID、配额占比（进度条隐藏重复百分比）
+  // 及挂载卷在线态与目录操作入口。
   Future<void> _showDetails(BuildContext context) async {
     final neu = NeuTheme.of(context);
     final ratio = vault.quotaBytes > 0
         ? (vault.usedBytes / vault.quotaBytes).clamp(0.0, 1.0)
         : 0.0;
     final offlineCount = vault.volumes.where((v) => !v.isOnline).length;
-    await showNeuDialog<void>(
-      context: context,
-      builder: (dialogContext) => NeuDialog(
-        title: vault.name,
-        subtitle: '$_modeLabel · ID: ${vault.vaultId}',
-        maxWidth: 500,
-        actions: <Widget>[
-          NeuButton(
-            label: '复制 ID',
-            icon: Icons.copy_rounded,
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: vault.vaultId));
-              if (dialogContext.mounted) {
-                NeuToast.success(dialogContext, '已复制存储池 ID');
-              }
-            },
-          ),
-          NeuButton(
-            label: '关闭',
-            tone: NeuButtonTone.primary,
-            onPressed: () => Navigator.of(dialogContext).pop(),
-          ),
-        ],
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: <Widget>[
-                Text(
-                  '已用 ${SystemEnvHelper.formatBytes(vault.usedBytes)} / 配额 ${SystemEnvHelper.formatBytes(vault.quotaBytes)}',
-                  style: Theme.of(dialogContext).textTheme.bodyMedium,
-                ),
-                Text(
-                  '${(ratio * 100).round()}%',
-                  style: Theme.of(dialogContext).textTheme.labelLarge?.copyWith(
-                        color: neu.accent,
-                        fontWeight: FontWeight.w700,
-                      ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            NeuProgressBar(value: ratio, height: 8),
-            if (offlineCount > 0) ...<Widget>[
-              const SizedBox(height: 12),
-              NeuStatusBadge(
-                label: '$offlineCount/${vault.volumes.length} 卷离线',
-                tone: NeuStatusTone.warning,
-              ),
-            ],
-            const SizedBox(height: 16),
-            Text(
-              '挂载卷明细 (${vault.volumes.length})',
-              style: Theme.of(dialogContext).textTheme.titleSmall,
-            ),
-            const SizedBox(height: 8),
-            if (vault.volumes.isEmpty)
-              Text(
-                '默认存储路径',
-                style: Theme.of(dialogContext).textTheme.bodySmall,
-              )
-            else
-              for (final vol in vault.volumes) ...<Widget>[
-                Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: neu.insetSurface,
-                    borderRadius: const BorderRadius.all(
-                      Radius.circular(NeuRadius.control),
-                    ),
-                    border: Border.all(color: neu.hairlineBorder),
+    await showInspector<void>(
+        context,
+        vault.name,
+        (dialogContext) =>
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Row(
+                children: <Widget>[
+                  NeuStatusBadge(
+                    label: _modeLabel,
+                    tone: NeuStatusTone.neutral,
+                    showDot: false,
                   ),
-                  child: Row(
+                  if (vault.e2eeEnabled) ...<Widget>[
+                    const SizedBox(width: 8),
+                    const NeuStatusBadge(
+                      label: '端到端加密',
+                      tone: NeuStatusTone.healthy,
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          '存储池 ID',
+                          style: Theme.of(dialogContext).textTheme.labelSmall,
+                        ),
+                        const SizedBox(height: 2),
+                        SelectableText(
+                          vault.vaultId,
+                          style: Theme.of(dialogContext)
+                              .textTheme
+                              .bodyMedium
+                              ?.copyWith(color: neu.textPrimary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  NeuButton(
+                    size: ControlSize.small,
+                    label: '复制 ID',
+                    semanticLabel: '复制存储池 ID',
+                    onPressed: () async {
+                      await Clipboard.setData(
+                        ClipboardData(text: vault.vaultId),
+                      );
+                      if (dialogContext.mounted) {
+                        NeuToast.success(dialogContext, '已复制存储池 ID');
+                      }
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Divider(height: 1, color: neu.dividerSubtle),
+              const SizedBox(height: 18),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: <Widget>[
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              vol.mountPath,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(dialogContext)
-                                  .textTheme
-                                  .bodySmall
-                                  ?.copyWith(color: neu.textPrimary),
+                        child: Text(
+                          '已用 ${SystemEnvHelper.formatBytes(vault.usedBytes)} / 配额 ${SystemEnvHelper.formatBytes(vault.quotaBytes)}',
+                          style: Theme.of(dialogContext).textTheme.bodyMedium,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${(ratio * 100).round()}%',
+                        style: Theme.of(dialogContext)
+                            .textTheme
+                            .labelLarge
+                            ?.copyWith(
+                              color: ratio >= 0.9
+                                  ? neu.danger
+                                  : (ratio >= 0.75 ? neu.warning : neu.accent),
+                              fontWeight: FontWeight.w500,
                             ),
-                            const SizedBox(height: 4),
-                            NeuStatusBadge(
-                              label: vol.isOnline ? '在线' : '离线',
-                              tone: vol.isOnline
-                                  ? NeuStatusTone.healthy
-                                  : NeuStatusTone.warning,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  // 百分比已展示于上方行尾，进度条隐藏重复百分比避免同屏叠印两次。
+                  NeuProgressBar(
+                    value: ratio,
+                    height: 8,
+                    showPercentage: false,
+                    fillColor: ratio >= 0.9
+                        ? neu.danger
+                        : (ratio >= 0.75 ? neu.warning : null),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '此占比基于该存储池设定的容量配额，并非磁盘物理总容量。',
+                    style: Theme.of(dialogContext).textTheme.labelSmall,
+                  ),
+                  if (offlineCount > 0) ...<Widget>[
+                    const SizedBox(height: 12),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: NeuStatusBadge(
+                        label: '$offlineCount/${vault.volumes.length} 卷离线',
+                        tone: NeuStatusTone.warning,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 18),
+                  Text(
+                    '挂载卷明细 (${vault.volumes.length})',
+                    style: Theme.of(dialogContext).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  if (vault.volumes.isEmpty)
+                    Text(
+                      '默认存储路径',
+                      style: Theme.of(dialogContext).textTheme.bodySmall,
+                    )
+                  else
+                    for (final vol in vault.volumes) ...<Widget>[
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: neu.insetSurface,
+                          borderRadius: const BorderRadius.all(
+                            Radius.circular(NeuRadius.control),
+                          ),
+                          border: Border.all(color: neu.hairlineBorder),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    vol.mountPath,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(dialogContext)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(color: neu.textPrimary),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  NeuStatusBadge(
+                                    label: vol.isOnline ? '在线' : '离线',
+                                    tone: vol.isOnline
+                                        ? NeuStatusTone.healthy
+                                        : NeuStatusTone.warning,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            NeuButton(
+                              size: ControlSize.small,
+                              glyph: Platform.isAndroid
+                                  ? null
+                                  : AppIconGlyph.folder,
+                              icon: Platform.isAndroid
+                                  ? Icons.copy_rounded
+                                  : null,
+                              label: Platform.isAndroid ? '复制路径' : '打开目录',
+                              onPressed: () =>
+                                  _openFolder(dialogContext, vol.mountPath),
                             ),
                           ],
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        tooltip: Platform.isAndroid ? '复制路径' : '打开目录',
-                        icon: Icon(
-                          Platform.isAndroid
-                              ? Icons.copy_rounded
-                              : Icons.folder_open_rounded,
-                          size: 18,
-                        ),
-                        onPressed: () =>
-                            _openFolder(dialogContext, vol.mountPath),
-                      ),
                     ],
-                  ),
-                ),
-              ],
-          ],
-        ),
-      ),
-    );
+                ],
+              ),
+            ]));
   }
 
   @override
@@ -741,8 +848,112 @@ class _VaultPoolCard extends StatelessWidget {
         vault.volumes.isEmpty || onlineCount == vault.volumes.length;
     final offlineCount = vault.volumes.length - onlineCount;
 
+    if (MediaQuery.sizeOf(context).width >= NeuTokens.breakpointWide) {
+      final theme = Theme.of(context).textTheme;
+      return Semantics(
+        button: true,
+        label: '${vault.name}，$_modeLabel，已用 ${(ratio * 100).round()}%，点击查看详情',
+        child: LightSurface(
+          radius: 8,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: const BorderRadius.all(Radius.circular(8)),
+              onTap: () => _showDetails(context),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
+                child: Row(
+                  children: <Widget>[
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: allOnline ? neu.insetSurface : neu.folderGoldSoft,
+                        borderRadius:
+                            const BorderRadius.all(Radius.circular(8)),
+                      ),
+                      child: Center(
+                        child: AppSvgIcon(
+                          AppIconGlyph.storage,
+                          size: 18,
+                          color: allOnline ? neu.textPrimary : neu.warning,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      flex: 4,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            vault.name,
+                            style: theme.titleSmall,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 3),
+                          Tooltip(
+                            message: mountPath,
+                            child: Text(
+                              mountPath,
+                              style: theme.bodySmall,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      flex: 3,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            '${SystemEnvHelper.formatBytes(vault.usedBytes)} / ${SystemEnvHelper.formatBytes(vault.quotaBytes)}',
+                            style: theme.labelMedium,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 7),
+                          NeuProgressBar(
+                            value: ratio,
+                            height: 5,
+                            fillColor: ratio >= 0.9
+                                ? neu.danger
+                                : (ratio >= 0.75 ? neu.warning : neu.accent),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 20),
+                    NeuStatusBadge(
+                      label: allOnline ? _modeLabel : '$offlineCount 卷离线',
+                      tone: allOnline
+                          ? NeuStatusTone.neutral
+                          : NeuStatusTone.warning,
+                      showDot: !allOnline,
+                    ),
+                    const SizedBox(width: 12),
+                    AppSvgIcon(
+                      AppIconGlyph.chevronRight,
+                      size: 15,
+                      strokeWidth: 1.75,
+                      color: neu.slateMuted,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     return NeuCard(
-      padding: const EdgeInsets.all(18),
+      padding: const EdgeInsets.all(15),
       onTap: () => _showDetails(context),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -750,11 +961,12 @@ class _VaultPoolCard extends StatelessWidget {
           Row(
             children: <Widget>[
               NeuIconBadge(
-                icon: Icons.layers_rounded,
-                color: neu.accent,
-                backgroundColor: neu.accentSoft,
+                glyph: AppIconGlyph.storage,
+                color: allOnline ? neu.textPrimary : neu.warning,
+                backgroundColor:
+                    allOnline ? neu.insetSurface : neu.folderGoldSoft,
                 size: 38,
-                iconSize: 20,
+                iconSize: 19,
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -767,11 +979,21 @@ class _VaultPoolCard extends StatelessWidget {
                       ),
                 ),
               ),
-              NeuStatusBadge(
-                label: allOnline
-                    ? _modeLabel
-                    : '$_modeLabel · $offlineCount/${vault.volumes.length} 卷离线',
-                tone: allOnline ? NeuStatusTone.accent : NeuStatusTone.warning,
+              const SizedBox(width: 8),
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 148),
+                  child: NeuStatusBadge(
+                    label: allOnline
+                        ? _modeLabel
+                        : '$offlineCount/${vault.volumes.length} 卷离线',
+                    tone: allOnline
+                        ? NeuStatusTone.neutral
+                        : NeuStatusTone.warning,
+                    showDot: !allOnline,
+                  ),
+                ),
               ),
             ],
           ),
@@ -779,27 +1001,37 @@ class _VaultPoolCard extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
-              Text(
-                '${SystemEnvHelper.formatBytes(vault.usedBytes)} / ${SystemEnvHelper.formatBytes(vault.quotaBytes)}',
-                style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+              Expanded(
+                child: Text(
+                  '${SystemEnvHelper.formatBytes(vault.usedBytes)} / ${SystemEnvHelper.formatBytes(vault.quotaBytes)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      ),
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '${(ratio * 100).round()}%',
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(
                       color: ratio >= 0.9
                           ? neu.danger
                           : (ratio >= 0.75 ? neu.warning : neu.accent),
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
                     ),
               ),
             ],
           ),
           const SizedBox(height: 8),
+          // 百分比已展示于上方行尾，进度条隐藏重复百分比避免移动端卡片上下连印两次同一数字。
           NeuProgressBar(
             value: ratio,
             height: 7,
+            showPercentage: false,
             fillColor: ratio >= 0.9
                 ? neu.danger
                 : (ratio >= 0.75 ? neu.warning : null),

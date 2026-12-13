@@ -76,6 +76,9 @@ class KeepAliveService : Service() {
         }
 
         @JvmStatic
+        external fun nativeDualStackEnabled(): Boolean
+
+        @JvmStatic
         external fun nativeStartKeepAliveServer(
             vaultPath: String,
             quotaGb: Long,

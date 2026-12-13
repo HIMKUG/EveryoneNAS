@@ -309,7 +309,7 @@ fn canonical_cache_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let stripped = crate::strip_windows_verbatim(&absolute.to_string_lossy());
-        return PathBuf::from(stripped.to_lowercase());
+        PathBuf::from(stripped.to_lowercase())
     }
     #[cfg(not(windows))]
     {
@@ -522,6 +522,11 @@ PRAGMA mmap_size = 268435456;";
                 created_at      INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS snapshot_holds (
+                snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                keep_until INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS sync_rules (
                 rule_id             TEXT PRIMARY KEY,
                 local_dir           TEXT NOT NULL,
@@ -717,6 +722,32 @@ PRAGMA mmap_size = 268435456;";
             ],
         )?;
         Ok(())
+    }
+
+    /// Persist the verified address and encrypted session records together.
+    /// Never resurrect trust if the device was removed while the handshake ran.
+    pub fn save_verified_peer_endpoint(
+        &self,
+        device_id: &str,
+        public_key: &[u8],
+        addr: std::net::SocketAddr,
+        settings: &[(&str, String)],
+    ) -> Result<bool> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE trusted_peers SET last_ip = ?1, last_port = ?2
+             WHERE device_id = ?3 AND ed25519_pubkey = ?4 AND revoked_at IS NULL",
+            params![addr.ip().to_string(), i64::from(addr.port()), device_id, public_key],
+        )?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        for (key, value) in settings {
+            Self::write_setting(&tx, key, value)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_trusted_peer(&self, device_id: &str) -> Result<Option<TrustedPeer>> {
@@ -1221,22 +1252,13 @@ PRAGMA mmap_size = 268435456;";
     }
 
     pub fn list_orphan_chunks(&self, vault_id: &str) -> Result<Vec<ChunkRecord>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT vault_id, hash_blake3, raw_size, stored_size, ref_count, last_scrub_at, scrub_status
-            FROM chunks
-            WHERE vault_id = ?1 AND ref_count <= 0
-            "#,
-        )?;
-        let rows = stmt
-            .query_map(params![vault_id], row_to_chunk)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.list_orphan_chunks_before(vault_id, i64::MAX)
     }
 
     /// Lists orphan chunks (`ref_count <= 0`) created at or before `max_created_at`,
     /// protecting in-flight uploads from premature GC before `create_snapshot` commits.
+    /// GC removes files before deleting index rows, so check both authoritative
+    /// reference tables here, even if a stale counter incorrectly reports zero.
     pub fn list_orphan_chunks_before(
         &self,
         vault_id: &str,
@@ -1248,6 +1270,14 @@ PRAGMA mmap_size = 268435456;";
             SELECT vault_id, hash_blake3, raw_size, stored_size, ref_count, last_scrub_at, scrub_status
             FROM chunks
             WHERE vault_id = ?1 AND ref_count <= 0 AND created_at <= ?2
+              AND NOT EXISTS (
+                  SELECT 1 FROM snapshot_chunks sc
+                  WHERE sc.vault_id = chunks.vault_id AND sc.chunk_hash = chunks.hash_blake3
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM catalog_chunk_refs cc
+                  WHERE cc.vault_id = chunks.vault_id AND cc.chunk_hash = chunks.hash_blake3
+              )
             "#,
         )?;
         let rows = stmt
@@ -1257,11 +1287,7 @@ PRAGMA mmap_size = 268435456;";
     }
 
     pub fn delete_chunk(&self, vault_id: &str, hash_blake3: &[u8; 32]) -> Result<bool> {
-        let conn = self.lock_conn();
-        let affected = conn.execute(
-            "DELETE FROM chunks WHERE vault_id = ?1 AND hash_blake3 = ?2 AND ref_count <= 0",
-            params![vault_id, hash_blake3.as_slice()],
-        )?;
+        let (affected, _) = self.delete_chunks_batch(vault_id, std::slice::from_ref(hash_blake3))?;
         Ok(affected > 0)
     }
 
@@ -1614,37 +1640,7 @@ PRAGMA mmap_size = 268435456;";
     }
 
     pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<bool> {
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE chunks
-             SET ref_count = MAX(
-                 0,
-                 ref_count - (
-                     SELECT COUNT(*) FROM snapshot_chunks sc
-                     WHERE sc.snapshot_id = ?1
-                       AND sc.vault_id = chunks.vault_id
-                       AND sc.chunk_hash = chunks.hash_blake3
-                 )
-             )
-             WHERE EXISTS (
-                 SELECT 1 FROM snapshot_chunks sc
-                 WHERE sc.snapshot_id = ?1
-                   AND sc.vault_id = chunks.vault_id
-                   AND sc.chunk_hash = chunks.hash_blake3
-             )",
-            params![snapshot_id],
-        )?;
-        tx.execute(
-            "DELETE FROM snapshot_chunks WHERE snapshot_id = ?1",
-            params![snapshot_id],
-        )?;
-        let affected = tx.execute(
-            "DELETE FROM snapshots WHERE snapshot_id = ?1",
-            params![snapshot_id],
-        )?;
-        tx.commit()?;
-        Ok(affected > 0)
+        Ok(self.delete_snapshots_batch(&[snapshot_id.to_owned()])? > 0)
     }
 
     // -------------------------------------------------------------------------
@@ -1854,10 +1850,39 @@ PRAGMA mmap_size = 268435456;";
         Ok(total)
     }
 
-    /// Batch-deletes expired snapshots in a single transaction (eliminates N+1 commits in GC).
+    /// An application-level retention hold can only be extended. It does not
+    /// protect against a machine administrator directly changing storage.
+    pub fn hold_snapshot(&self, id: &str, days: u32) -> Result<i64> {
+        if !(1..=3650).contains(&days) {
+            return Err(LanVaultError::InvalidState("保护期须为 1 至 3650 天".into()));
+        }
+        let conn = self.lock_durable_writer()?;
+        let until = unix_timestamp_secs() + i64::from(days) * 86400;
+        Ok(conn.query_row(
+            "INSERT INTO snapshot_holds(snapshot_id, keep_until)
+             SELECT snapshot_id, ?2 FROM snapshots WHERE snapshot_id = ?1
+             ON CONFLICT(snapshot_id) DO UPDATE SET keep_until = MAX(keep_until, excluded.keep_until)
+             RETURNING keep_until",
+            params![id, until], |row| row.get(0),
+        )?)
+    }
+
+    pub fn snapshot_holds(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT snapshot_id, keep_until FROM snapshot_holds WHERE keep_until > ?1")?;
+        let rows = stmt.query_map(params![unix_timestamp_secs()], |row| Ok((row.get(0)?,row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+    }
+
     pub fn delete_snapshots_batch(&self, snapshot_ids: &[String]) -> Result<usize> {
+        Ok(self.expire_snapshots(snapshot_ids)?.len())
+    }
+
+    /// Recheck holds in the writer transaction and report exactly which
+    /// manifests may be removed, even if selection raced a new hold.
+    pub fn expire_snapshots(&self, snapshot_ids: &[String]) -> Result<Vec<String>> {
         if snapshot_ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let _probe = crate::debug_telemetry::ProbeGuard::start(
             "core.db",
@@ -1866,35 +1891,32 @@ PRAGMA mmap_size = 268435456;";
         );
         let mut conn = self.lock_durable_writer()?;
         let tx = conn.transaction()?;
-        let mut total = 0usize;
+        let mut removed = Vec::new();
+        let now = unix_timestamp_secs();
         for id in snapshot_ids {
-            tx.execute(
-                "UPDATE chunks
-                 SET ref_count = MAX(
-                     0,
-                     ref_count - (
-                         SELECT COUNT(*) FROM snapshot_chunks sc
-                         WHERE sc.snapshot_id = ?1
-                           AND sc.vault_id = chunks.vault_id
-                           AND sc.chunk_hash = chunks.hash_blake3
-                     )
-                 )
-                 WHERE EXISTS (
-                     SELECT 1 FROM snapshot_chunks sc
-                     WHERE sc.snapshot_id = ?1
-                       AND sc.vault_id = chunks.vault_id
-                       AND sc.chunk_hash = chunks.hash_blake3
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM snapshot_holds WHERE snapshot_id=?1 AND keep_until>?2)",
+                params![id,now], |row| row.get::<_,bool>(0),
+            )? { continue; }
+            // Each (snapshot_id, chunk_hash) is unique. Drive the update from
+            // those references instead of scanning every vault for each snapshot.
+            tx.prepare_cached(
+                "UPDATE chunks SET ref_count = MAX(0, ref_count - 1)
+                 WHERE (vault_id, hash_blake3) IN (
+                     SELECT vault_id, chunk_hash FROM snapshot_chunks WHERE snapshot_id = ?1
                  )",
-                params![id],
-            )?;
+            )?
+            .execute(params![id])?;
             tx.execute(
                 "DELETE FROM snapshot_chunks WHERE snapshot_id = ?1",
                 params![id],
             )?;
-            total += tx.execute("DELETE FROM snapshots WHERE snapshot_id = ?1", params![id])?;
+            if tx.execute("DELETE FROM snapshots WHERE snapshot_id = ?1", params![id])? != 0 {
+                removed.push(id.clone());
+            }
         }
         tx.commit()?;
-        Ok(total)
+        Ok(removed)
     }
 
     /// Batch-deletes orphan records and decrements quota usage in one transaction.
@@ -2146,16 +2168,29 @@ PRAGMA mmap_size = 268435456;";
     }
 
     pub fn list_transfer_records(&self, limit: usize) -> Result<Vec<TransferHistoryRecord>> {
+        self.transfer_records(limit, false)
+    }
+
+    pub fn list_received_transfers(&self, limit: usize) -> Result<Vec<TransferHistoryRecord>> {
+        self.transfer_records(limit, true)
+    }
+
+    fn transfer_records(
+        &self,
+        limit: usize,
+        received_only: bool,
+    ) -> Result<Vec<TransferHistoryRecord>> {
         let conn = self.lock_conn();
         let capped = limit.clamp(1, 200) as i64;
         let mut stmt = conn.prepare(
             "SELECT id, direction, kind, title, subtitle, peer_name, content, size_bytes, created_at
              FROM transfer_history
+             WHERE NOT ?2 OR direction = 'received'
              ORDER BY id DESC
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![capped], |row| {
+            .query_map(params![capped, received_only], |row| {
                 Ok(TransferHistoryRecord {
                     id: row.get(0)?,
                     direction: row.get(1)?,
@@ -2994,7 +3029,22 @@ mod tests {
             db.get_chunk("vault-1", &hash).unwrap().unwrap().ref_count,
             1
         );
+        let mut shared = snapshot.clone();
+        shared.snapshot_id = "snapshot-2".to_owned();
+        assert!(db.insert_snapshot_with_chunks(&shared, &[hash]).unwrap());
+        let expiry = db.hold_snapshot("snapshot-2", 5).unwrap();
+        assert_eq!(db.hold_snapshot("snapshot-2", 1).unwrap(), expiry);
+        assert!(!db.delete_snapshot("snapshot-2").unwrap());
+        assert!(db.hold_snapshot("does-not-exist", 1).is_err());
+        assert_eq!(db.get_chunk("vault-1", &hash).unwrap().unwrap().ref_count, 2);
+        db.lock_conn().execute("UPDATE snapshot_holds SET keep_until=0", []).unwrap();
         assert!(db.delete_snapshot("snapshot-1").unwrap());
+        assert_eq!(db.get_chunk("vault-1", &hash).unwrap().unwrap().ref_count, 1);
+        db.decrement_chunk_ref("vault-1", &hash).unwrap();
+        assert!(db.list_orphan_chunks("vault-1").unwrap().is_empty());
+        assert!(!db.delete_chunk("vault-1", &hash).unwrap());
+        assert!(db.delete_snapshot("snapshot-2").unwrap());
+        assert_eq!(db.list_orphan_chunks("vault-1").unwrap().len(), 1);
         assert_eq!(
             db.get_chunk("vault-1", &hash).unwrap().unwrap().ref_count,
             0

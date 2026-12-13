@@ -482,6 +482,7 @@ class VaultSummaryModel {
 class SnapshotSummaryModel {
   const SnapshotSummaryModel({
     required this.snapshotId,
+    this.ruleId = '',
     required this.vaultId,
     required this.deviceId,
     required this.retentionTier,
@@ -491,6 +492,7 @@ class SnapshotSummaryModel {
   });
 
   final String snapshotId;
+  final String ruleId;
   final String vaultId;
   final String deviceId;
   final String retentionTier;
@@ -500,6 +502,7 @@ class SnapshotSummaryModel {
 
   String get retentionLabel {
     return switch (retentionTier.toLowerCase()) {
+      'hourly' => '每小时',
       'daily' => '每日保留',
       'weekly' => '每周保留',
       'monthly' => '每月保留',
@@ -511,6 +514,7 @@ class SnapshotSummaryModel {
   factory SnapshotSummaryModel.fromJson(Map<String, dynamic> json) {
     return SnapshotSummaryModel(
       snapshotId: json['snapshot_id'] as String,
+      ruleId: json['rule_id'] as String? ?? '',
       vaultId: json['vault_id'] as String,
       deviceId: json['device_id'] as String,
       retentionTier: json['retention_tier'] as String,
@@ -547,6 +551,32 @@ class BitRotScrubResultModel {
       status: json['status'] as String,
     );
   }
+}
+
+String formatEndpoint(String host, int? port) {
+  if (port == null) return host;
+  final addr = host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+  return '$addr:$port';
+}
+
+@immutable
+class DualStackStatus {
+  const DualStackStatus({
+    required this.enabled,
+    required this.active,
+    required this.ipv6Addresses,
+  });
+
+  final bool enabled;
+  final bool active;
+  final List<String> ipv6Addresses;
+
+  factory DualStackStatus.fromJson(Map<String, dynamic> json) =>
+      DualStackStatus(
+        enabled: json['enabled'] as bool,
+        active: json['active'] as bool,
+        ipv6Addresses: (json['ipv6_addresses'] as List).cast<String>(),
+      );
 }
 
 /// 本机配对信息模型（对齐 `get_pairing_info`）。
@@ -1659,6 +1689,8 @@ class OutboxMessageViewModel {
 
 /// 严格对齐 `crates/lanvault-ffi/src/api.rs` 导出函数的抽象契约。
 abstract class LanVaultRustFfi {
+  Future<Map<String, dynamic>> desktopCall(
+      String method, Map<String, Object?> payload);
   Stream<DiscoveredPeer> startMdnsScan();
   Future<String> pairWithPin({
     required String ip,
@@ -1787,6 +1819,9 @@ abstract class LanVaultRustFfi {
   Future<int?> autostartLocalServer();
 
   /// 是否在每次启动时自动开启存储服务。
+  Future<DualStackStatus> getDualStack();
+  Future<DualStackStatus> setDualStack(bool enabled);
+  Future<void> updatePeerEndpoint(String deviceId, String host, int port);
   Future<bool> getAutostartServer();
 
   Future<bool> setAutostartServer(bool enabled);
@@ -2006,50 +2041,36 @@ class _FfiWorker {
   ReceivePort? _replyPort;
   bool _dead = false;
 
-  static _FfiWorker? _instance;
-  static Future<_FfiWorker>? _starting;
-  static _FfiWorker? _transferInstance;
-  static Future<_FfiWorker>? _transferStarting;
+  static final _lanes = <String, Future<_FfiWorker>>{};
 
   static const Set<String> _heavyFfiOps = <String>{
     'trigger_incremental_scan',
     'push_clipboard_file',
+    'enqueue_message_file',
+    'trigger_group_rule_sync',
+    'network_action',
     'restore_snapshot',
     'trigger_bit_rot_scrub',
   };
 
-  /// 获取（必要时启动）常驻 worker：控制通道与长耗时传输通道隔离，避免传输阻塞进度轮询与 UI 响应。
-  static Future<_FfiWorker> acquire({bool heavy = false}) {
-    if (heavy) {
-      final existing = _transferInstance;
-      if (existing != null && !existing._dead) {
-        return Future<_FfiWorker>.value(existing);
+  // Don't let a pending pairing request or a file transfer block a local stop.
+  static Future<_FfiWorker> acquire(String method) {
+    final lane = method.startsWith('desktop_')
+        ? 'desktop'
+        : _heavyFfiOps.contains(method)
+            ? 'transfer'
+            : 'control';
+    return _lanes.putIfAbsent(lane, () async {
+      try {
+        return await _spawn(lane);
+      } catch (_) {
+        _lanes.remove(lane);
+        rethrow;
       }
-      final inFlight = _transferStarting;
-      if (inFlight != null) return inFlight;
-      final future = _FfiWorker._spawn(isTransfer: true).whenComplete(() {
-        if (_transferStarting != null && _transferInstance == null) {
-          _transferStarting = null;
-        }
-      });
-      _transferStarting = future;
-      return future;
-    }
-    final existing = _instance;
-    if (existing != null && !existing._dead) {
-      return Future<_FfiWorker>.value(existing);
-    }
-    final inFlight = _starting;
-    if (inFlight != null) return inFlight;
-    // 失败必须清掉 `_starting`，否则后续调用会永远 await 一个已失败的 Future。
-    final future = _FfiWorker._spawn(isTransfer: false).whenComplete(() {
-      if (_starting != null && _instance == null) _starting = null;
     });
-    _starting = future;
-    return future;
   }
 
-  static Future<_FfiWorker> _spawn({bool isTransfer = false}) async {
+  static Future<_FfiWorker> _spawn(String lane) async {
     final replyPort = ReceivePort();
     final hostPort = replyPort.sendPort;
     final handshake = Completer<SendPort>();
@@ -2057,17 +2078,18 @@ class _FfiWorker {
     await Isolate.spawn<_WorkerBootstrap>(
       _ffiWorkerMain,
       _WorkerBootstrap(hostPort),
-      debugName: 'everyonenas-ffi-worker',
+      debugName: 'everyonenas-ffi-$lane',
+      onExit: hostPort,
     );
 
-    late _FfiWorker worker;
+    _FfiWorker? worker;
     replyPort.listen((Object? message) {
       if (message is SendPort) {
         if (!handshake.isCompleted) handshake.complete(message);
         return;
       }
       if (message is _WorkerReply) {
-        final completer = worker._pending.remove(message.requestId);
+        final completer = worker?._pending.remove(message.requestId);
         if (completer != null && !completer.isCompleted) {
           if (message.error != null) {
             completer.completeError(StateError(message.error!));
@@ -2078,7 +2100,13 @@ class _FfiWorker {
         return;
       }
       // isolate 退出或异常：标记死亡，后续调用会重建 worker。
-      worker._markDead();
+      if (!handshake.isCompleted) {
+        handshake.completeError(StateError('FFI worker isolate exited'));
+        replyPort.close();
+      } else {
+        _lanes.remove(lane);
+        worker?._markDead();
+      }
     });
 
     final sendPort = await handshake.future.timeout(
@@ -2089,20 +2117,11 @@ class _FfiWorker {
       },
     );
     worker = _FfiWorker._(sendPort).._replyPort = replyPort;
-    if (isTransfer) {
-      _transferInstance = worker;
-      _transferStarting = null;
-    } else {
-      _instance = worker;
-      _starting = null;
-    }
     return worker;
   }
 
   void _markDead() {
     _dead = true;
-    if (identical(_instance, this)) _instance = null;
-    _starting = null;
     _replyPort?.close();
     _replyPort = null;
     for (final completer in _pending.values) {
@@ -2202,6 +2221,11 @@ void _ffiWorkerMain(_WorkerBootstrap bootstrap) {
 class NativeLanVaultRustFfi implements LanVaultRustFfi {
   NativeLanVaultRustFfi();
 
+  @override
+  Future<Map<String, dynamic>> desktopCall(
+          String method, Map<String, Object?> payload) =>
+      _callAsync(method, payload);
+
   /// 常驻 worker 不可用（例如被系统回收）时的一次性兜底。
   Future<Map<String, dynamic>> _callViaOneShotIsolate(
     String fnName,
@@ -2216,8 +2240,7 @@ class NativeLanVaultRustFfi implements LanVaultRustFfi {
   ) async {
     final encoded = jsonEncode(payload);
     try {
-      final worker = await _FfiWorker.acquire(
-          heavy: _FfiWorker._heavyFfiOps.contains(fnName));
+      final worker = await _FfiWorker.acquire(fnName);
       return await worker.call(fnName, encoded);
     } catch (error) {
       // 只有"worker 起不来"才回退；Rust 侧返回的业务错误必须原样抛给调用方，
@@ -2867,6 +2890,25 @@ class NativeLanVaultRustFfi implements LanVaultRustFfi {
   }
 
   @override
+  Future<DualStackStatus> getDualStack() async => DualStackStatus.fromJson(
+      await _callAsync('get_dual_stack', const <String, Object?>{}));
+
+  @override
+  Future<DualStackStatus> setDualStack(bool enabled) async =>
+      DualStackStatus.fromJson(await _callAsync(
+          'set_dual_stack', <String, Object?>{'enabled': enabled}));
+
+  @override
+  Future<void> updatePeerEndpoint(
+      String deviceId, String host, int port) async {
+    await _callAsync('update_peer_endpoint', <String, Object?>{
+      'device_id': deviceId,
+      'ip': host,
+      'port': port,
+    });
+  }
+
+  @override
   Future<bool> getAutostartServer() async {
     final resp =
         await _callAsync('get_autostart_server', const <String, Object?>{});
@@ -3362,6 +3404,52 @@ class LanVaultBridge {
   }
 
   /// 打开/关闭"随软件启动自动开启存储服务"。
+  Future<String> desktopRequest(String deviceId, bool control) async {
+    final response = await _ffi.desktopCall(
+        'desktop_request', {'device_id': deviceId, 'control': control});
+    return response['id'] as String;
+  }
+
+  Future<Map<String, dynamic>> desktopPoll(String id, int after) =>
+      _ffi.desktopCall('desktop_poll', {'id': id, 'after': after});
+
+  Future<void> desktopInput(
+      String id, List<Map<String, Object?>> events) async {
+    await _ffi.desktopCall('desktop_input', {'id': id, 'events': events});
+  }
+
+  Future<void> desktopClose(String id) async {
+    await _ffi.desktopCall('desktop_close', {'id': id});
+  }
+
+  Future<Map<String, dynamic>> desktopHostPoll() =>
+      _ffi.desktopCall('desktop_host_poll', const {});
+
+  Future<void> desktopHostRespond(String id,
+      {required bool accept, required bool control}) async {
+    await _ffi.desktopCall('desktop_host_respond',
+        {'id': id, 'accept': accept, 'control': control});
+  }
+
+  Future<void> desktopHostStop() async {
+    await _ffi.desktopCall('desktop_host_stop', const {});
+  }
+
+  Future<Map<String, dynamic>> networkAction(String deviceId, String action,
+      [Map<String, Object?> options = const {}]) =>
+      _ffi.desktopCall('network_action',
+          {...options, 'device_id': deviceId, 'action': action});
+
+  Future<DualStackStatus> getDualStack() => _ffi.getDualStack();
+  Future<DualStackStatus> setDualStack(bool enabled) =>
+      _ffi.setDualStack(enabled);
+
+  Future<void> updatePeerEndpoint(
+      String deviceId, String host, int port) async {
+    await _ffi.updatePeerEndpoint(deviceId, host.trim(), port);
+    await refreshPairedPeers();
+  }
+
   Future<bool> getAutostartServer() => _ffi.getAutostartServer();
 
   Future<bool> setAutostartServer(bool enabled) async {
@@ -3444,7 +3532,15 @@ class LanVaultBridge {
       return '管理密码不正确或验证次数过多，请稍后再试';
     }
     if (lower.contains('connection refused') || lower.contains('timed out')) {
-      return '无法连接目标设备，请确认两台设备在同一局域网且服务端已启动';
+      return '无法连接目标设备，请检查地址、端口、网络和服务状态';
+    }
+    if (lower.contains('no outgoing session')) {
+      return '请先从本机发起配对，再更改连接地址';
+    }
+    if (lower.contains('expected an ipv4') ||
+        lower.contains('invalid bracketed') ||
+        lower.contains('peer must be a unicast')) {
+      return '请输入有效的域名、IPv4 或 IPv6 地址，端口请单独填写';
     }
     if (lower.contains('no paired peer session')) {
       return '当前尚未连接已配对设备，请先在“设备”页完成配对';
@@ -3595,7 +3691,7 @@ class LanVaultBridge {
     required int port,
   }) async {
     if (ip.trim().isEmpty) {
-      throw ArgumentError.value(ip, 'ip', '对端 IP 地址不能为空');
+      throw ArgumentError.value(ip, 'ip', '对端地址不能为空');
     }
     if (port <= 0 || port > 65535) {
       throw RangeError.range(port, 1, 65535, 'port');
@@ -3958,6 +4054,39 @@ class LanVaultBridge {
 
   Future<List<SnapshotSummaryModel>> listSnapshots({String? vaultId}) =>
       _ffi.listSnapshots(vaultId: vaultId);
+
+  Future<Map<String, dynamic>> _libraryCall(
+      String method, Map<String, Object?> args) {
+    final client = _ffi;
+    if (client is! NativeLanVaultRustFfi) {
+      throw UnsupportedError('当前引擎不支持文件目录');
+    }
+    return client._callAsync(method, args);
+  }
+
+  Future<List<SnapshotSummaryModel>> peerSnapshots() async {
+    final data = await _libraryCall('peer_snapshots', {});
+    return (data['snapshots'] as List)
+        .map((e) => SnapshotSummaryModel.fromJson(e))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> snapshotIndex(String id) =>
+      _libraryCall('snapshot_index', {'snapshot_id': id});
+
+  Future<Map<String, int>> snapshotHolds({String? id, int? days}) async {
+    final result = await _libraryCall('snapshot_holds',
+        {if (id != null) 'snapshot_id': id, if (days != null) 'days': days});
+    return Map<String, int>.from(result['holds']);
+  }
+
+  Future<RestoreSnapshotResultModel> restoreSelection(
+      String id, List<String> paths, String destination) async {
+    if (paths.isEmpty) throw ArgumentError('请选择文件');
+    return RestoreSnapshotResultModel.fromJson(await _libraryCall(
+        'restore_snapshot',
+        {'snapshot_id': id, 'paths': paths, 'target_dir': destination}));
+  }
 
   Future<BitRotScrubResultModel> triggerBitRotScrub() =>
       _ffi.triggerBitRotScrub();
