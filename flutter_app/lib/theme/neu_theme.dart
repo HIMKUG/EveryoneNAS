@@ -136,6 +136,26 @@ abstract final class NeuMotion {
     return resolvePageEnter(context);
   }
 
+  /// 分段/视图切换动效的时长倍率：在状态时长基础上乘以该系数，1 为最初速度，
+  /// 0.5 即两倍速；让滑块、页头淡换与正文滑动同步调整。
+  static const double switchSlowdown = 0.5;
+
+  static Duration scaleSwitchDuration(Duration duration) {
+    return Duration(
+      microseconds: (duration.inMicroseconds * switchSlowdown).round(),
+    );
+  }
+
+  static Duration resolveSwitch(BuildContext context) {
+    final base = resolveState(context);
+    return isReduced(context) ? base : scaleSwitchDuration(base);
+  }
+
+  static Duration resolveSwitchExit(BuildContext context) {
+    final base = resolvePageExit(context);
+    return isReduced(context) ? base : scaleSwitchDuration(base);
+  }
+
   static Curve resolvePressCurve(BuildContext context) {
     return isReduced(context) ? reducedCurve : pressCurve;
   }
@@ -1121,10 +1141,10 @@ class NeuMotionSwitcher extends StatelessWidget {
     return AnimatedSwitcher(
       duration: reduced
           ? NeuMotion.reducedDuration
-          : NeuMotion.resolvePageEnter(context),
+          : NeuMotion.resolveSwitch(context),
       reverseDuration: reduced
           ? NeuMotion.reducedDuration
-          : NeuMotion.resolvePageExit(context),
+          : NeuMotion.resolveSwitchExit(context),
       switchInCurve: NeuMotion.resolvePressCurve(context),
       switchOutCurve: NeuMotion.resolveExitCurve(context),
       layoutBuilder: (currentChild, previousChildren) {
@@ -1153,6 +1173,140 @@ class NeuMotionSwitcher extends StatelessWidget {
         );
       },
       child: child,
+    );
+  }
+}
+
+/// 横向滑动切换器：分段/视图横向切换时，旧内容向切换反方向滑出并淡出，
+/// 新内容从切换方向滑入并淡入；`direction > 0` 表示切向右侧选项（新内容自右侧进入）。
+///
+/// 传入的 [child] 必须带随视图变化的 key，key 变化才触发过渡；仅数据刷新时保持原位。
+/// 高度变化由 [AnimatedSize] 平滑过渡；开启系统「减弱动态效果」时直接切换。
+class NeuSlideSwitcher extends StatefulWidget {
+  const NeuSlideSwitcher({
+    super.key,
+    required this.child,
+    this.direction = 1,
+    this.slideDistance = 32,
+  });
+
+  final Widget child;
+  final int direction;
+  final double slideDistance;
+
+  @override
+  State<NeuSlideSwitcher> createState() => _NeuSlideSwitcherState();
+}
+
+class _NeuSlideSwitcherState extends State<NeuSlideSwitcher>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  Duration _duration = NeuMotion.stateDuration;
+  Curve _curve = NeuMotion.stateCurve;
+  bool _reduced = false;
+  Widget? _current;
+  Widget? _outgoing;
+  int _direction = 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _current = widget.child;
+    _direction = widget.direction >= 0 ? 1 : -1;
+    _controller = AnimationController(
+      vsync: this,
+      value: 1,
+      duration: _duration,
+    )..addStatusListener(_handleStatus);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduced = NeuMotion.isReduced(context);
+    _duration = NeuMotion.resolveSwitch(context);
+    _curve = NeuMotion.resolveStateCurve(context);
+    _controller.duration = _duration;
+    if (_reduced) {
+      _outgoing = null;
+      _controller.value = 1;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant NeuSlideSwitcher oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.child.key != oldWidget.child.key) {
+      _outgoing = _current;
+      _current = widget.child;
+      _direction = widget.direction >= 0 ? 1 : -1;
+      if (_reduced) {
+        _outgoing = null;
+        _controller.value = 1;
+      } else {
+        _controller.duration = _duration;
+        _controller.forward(from: 0);
+      }
+    } else {
+      _current = widget.child;
+    }
+  }
+
+  void _handleStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && _outgoing != null) {
+      setState(() => _outgoing = null);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.removeStatusListener(_handleStatus);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_reduced) return widget.child;
+    final current = _current ?? widget.child;
+    final outgoing = _outgoing;
+    final distance = widget.slideDistance;
+    return ClipRect(
+      child: AnimatedSize(
+        duration: _duration,
+        curve: _curve,
+        alignment: Alignment.topCenter,
+        child: AnimatedBuilder(
+          animation: _controller,
+          builder: (context, _) {
+            final t = _curve.transform(_controller.value).clamp(0.0, 1.0);
+            double dx(double progress) => _direction * distance * progress;
+            Widget layer(Widget child, double offset, double opacity) {
+              return Opacity(
+                opacity: opacity.clamp(0.0, 1.0),
+                child: Transform.translate(
+                  offset: Offset(offset, 0),
+                  child: SizedBox(width: double.infinity, child: child),
+                ),
+              );
+            }
+
+            return Stack(
+              alignment: Alignment.topLeft,
+              clipBehavior: Clip.hardEdge,
+              children: <Widget>[
+                if (outgoing != null)
+                  IgnorePointer(
+                    child: ExcludeSemantics(
+                      child: layer(outgoing, dx(-t), 1 - t),
+                    ),
+                  ),
+                layer(current, dx(1 - t), t),
+              ],
+            );
+          },
+        ),
+      ),
     );
   }
 }
@@ -1882,7 +2036,7 @@ class _NeuSegmentedControlState<T> extends State<NeuSegmentedControl<T>> {
   @override
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
-    final duration = NeuMotion.resolveState(context);
+    final duration = NeuMotion.resolveSwitch(context);
     final curve = NeuMotion.resolveStateCurve(context);
 
     const double outerRadius = NeuRadius.segmentedTrack;

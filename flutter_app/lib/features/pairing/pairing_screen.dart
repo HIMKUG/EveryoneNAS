@@ -54,6 +54,7 @@ class _PairingScreenState extends State<PairingScreen>
   Timer? _scanTimeoutTimer;
 
   _DeviceTab _activeTab = _DeviceTab.paired;
+  int _slideDirection = 1;
   _PeerFilter _peerFilter = _PeerFilter.all;
   String? _selectedPeerId;
   bool _scanning = false;
@@ -86,6 +87,10 @@ class _PairingScreenState extends State<PairingScreen>
     final match = peers.where((p) => p.deviceId == targetId).firstOrNull;
     setState(() {
       _selectedPeerId = targetId;
+      if (_activeTab != _DeviceTab.paired) {
+        _slideDirection =
+            _DeviceTab.paired.index >= _activeTab.index ? 1 : -1;
+      }
       _activeTab = _DeviceTab.paired;
     });
     if (match != null) {
@@ -111,7 +116,11 @@ class _PairingScreenState extends State<PairingScreen>
     if (oldWidget.section != widget.section) {
       if (_scanning && widget.section != 1) _stopScan();
       if (widget.section == 1 && !_scanning) _scanOnEntry();
-      _activeTab = _DeviceTab.values[widget.section ?? 0];
+      final next = _DeviceTab.values[widget.section ?? 0];
+      if (next != _activeTab) {
+        _slideDirection = next.index >= _activeTab.index ? 1 : -1;
+      }
+      _activeTab = next;
     }
   }
 
@@ -590,7 +599,11 @@ class _PairingScreenState extends State<PairingScreen>
 
   void _section(int index) {
     if (_scanning && index != 1) _stopScan();
-    setState(() => _activeTab = _DeviceTab.values[index]);
+    final next = _DeviceTab.values[index];
+    if (next != _activeTab) {
+      _slideDirection = next.index >= _activeTab.index ? 1 : -1;
+    }
+    setState(() => _activeTab = next);
     widget.onSectionChanged?.call(index);
   }
 
@@ -791,7 +804,7 @@ class _PairingScreenState extends State<PairingScreen>
         builder: (context, peers, _) {
           final online = peers.where((p) => p.online).length;
           return SingleChildScrollView(
-              key: PageStorageKey('devices-$section'),
+              key: const PageStorageKey<String>('devices'),
               padding: EdgeInsets.all(WorkspaceSpacing.page(context)),
               child: NeuPageContainer(
                   child: Column(
@@ -811,54 +824,59 @@ class _PairingScreenState extends State<PairingScreen>
                           ),
                         ),
                       ),
-                    NeuPageHeader(
-                        title: wide || section == 1 || sharing
-                            ? (sharing
-                                ? '远程桌面'
+                    NeuMotionSwitcher(
+                      child: KeyedSubtree(
+                        key: ValueKey<int>(section),
+                        child: NeuPageHeader(
+                            title: wide || section == 1 || sharing
+                                ? (sharing
+                                    ? '远程桌面'
+                                    : section == 1
+                                        ? '添加设备'
+                                        : '设备')
+                                : null,
+                            subtitle: sharing
+                                ? '由对方逐次确认查看或控制权限，随时可立即停止。'
                                 : section == 1
-                                    ? '添加设备'
-                                    : '设备')
-                            : null,
-                        subtitle: sharing
-                            ? '由对方逐次确认查看或控制权限，随时可立即停止。'
-                            : section == 1
-                                ? '在同一局域网中发现附近设备，或手动连接公网/中继主机。'
-                                : section == 2
-                                    ? '${_deviceGroups.length} 个设备组 · 按用途管理备份和镜像规则'
-                                    : '${peers.length} 台已配对 · $online 台在线',
-                        actions: [
-                          if (section == 1)
-                            NeuButton(
-                                label: _scanning ? '停止扫描' : '扫描局域网',
-                                icon: _scanning
-                                    ? Icons.stop_rounded
-                                    : Icons.radar_rounded,
-                                tone: _discovered.isEmpty && !_scanning
-                                    ? NeuButtonTone.primary
-                                    : NeuButtonTone.neutral,
-                                onPressed: _toggleScan),
-                          if (section == 0)
-                            NeuButton(
-                                label: '添加设备',
-                                glyph: AppIconGlyph.plus,
-                                tone: NeuButtonTone.primary,
-                                onPressed: _discover),
-                          if (section == 2)
-                            NeuButton(
-                                label: '新建设备组',
-                                glyph: AppIconGlyph.plus,
-                                tone: NeuButtonTone.primary,
-                                onPressed: _openCreateGroupDialog),
-                          if (sharing && WindowChrome.isSupported)
-                            NeuButton(
-                                label: '共享本机桌面',
-                                glyph: AppIconGlyph.remoteDesktop,
-                                tone: NeuButtonTone.primary,
-                                onPressed: () => Navigator.of(context).push(
-                                    NeuSlidePageRoute<void>(
-                                        builder: (_) => DesktopHost(
-                                            bridge: widget.bridge)))),
-                        ]),
+                                    ? '在同一局域网中发现附近设备，或手动连接公网/中继主机。'
+                                    : section == 2
+                                        ? '${_deviceGroups.length} 个设备组 · 按用途管理备份和镜像规则'
+                                        : '${peers.length} 台已配对 · $online 台在线',
+                            actions: [
+                              if (section == 1)
+                                NeuButton(
+                                    label: _scanning ? '停止扫描' : '扫描局域网',
+                                    icon: _scanning
+                                        ? Icons.stop_rounded
+                                        : Icons.radar_rounded,
+                                    tone: _discovered.isEmpty && !_scanning
+                                        ? NeuButtonTone.primary
+                                        : NeuButtonTone.neutral,
+                                    onPressed: _toggleScan),
+                              if (section == 0)
+                                NeuButton(
+                                    label: '添加设备',
+                                    glyph: AppIconGlyph.plus,
+                                    tone: NeuButtonTone.primary,
+                                    onPressed: _discover),
+                              if (section == 2)
+                                NeuButton(
+                                    label: '新建设备组',
+                                    glyph: AppIconGlyph.plus,
+                                    tone: NeuButtonTone.primary,
+                                    onPressed: _openCreateGroupDialog),
+                              if (sharing && WindowChrome.isSupported)
+                                NeuButton(
+                                    label: '共享本机桌面',
+                                    glyph: AppIconGlyph.remoteDesktop,
+                                    tone: NeuButtonTone.primary,
+                                    onPressed: () => Navigator.of(context).push(
+                                        NeuSlidePageRoute<void>(
+                                            builder: (_) => DesktopHost(
+                                                bridge: widget.bridge)))),
+                            ]),
+                      ),
+                    ),
                     const SizedBox(height: 20),
                     if (section == 0 || section == 2) ...[
                       Wrap(
@@ -931,23 +949,36 @@ class _PairingScreenState extends State<PairingScreen>
                           ],
                         ),
                       ],
-                      if (section == 0 && _pairedLoadError != null) ...[
-                        const SizedBox(height: 12),
-                        WorkspaceStatusBanner(
-                          tone: NeuStatusTone.danger,
-                          message: '读取已配对设备失败：$_pairedLoadError',
-                          action: NeuButton(
-                            size: ControlSize.small,
-                            label: '重试',
-                            onPressed: () => _refreshPairedPeers(),
+                      NeuSlideSwitcher(
+                        key: const ValueKey<String>('devices-section-slide'),
+                        direction: _slideDirection,
+                        child: KeyedSubtree(
+                          key: ValueKey<int>(section),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              if (section == 0 &&
+                                  _pairedLoadError != null) ...[
+                                const SizedBox(height: 12),
+                                WorkspaceStatusBanner(
+                                  tone: NeuStatusTone.danger,
+                                  message: '读取已配对设备失败：$_pairedLoadError',
+                                  action: NeuButton(
+                                    size: ControlSize.small,
+                                    label: '重试',
+                                    onPressed: () => _refreshPairedPeers(),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 16),
+                              if (section == 0)
+                                _buildPairedListCard(context, peers)
+                              else
+                                _buildDeviceGroupsSection(context, peers, wide),
+                            ],
                           ),
                         ),
-                      ],
-                      const SizedBox(height: 16),
-                      if (section == 0)
-                        _buildPairedListCard(context, peers)
-                      else
-                        _buildDeviceGroupsSection(context, peers, wide),
+                      ),
                     ],
                     if (section == 1) ...[
                       WorkspaceSectionHeader(

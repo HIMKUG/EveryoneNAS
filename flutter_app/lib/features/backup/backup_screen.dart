@@ -56,6 +56,7 @@ class _BackupScreenState extends State<BackupScreen> {
   ];
 
   int _subTab = 0;
+  int _subTabSlideDirection = 1;
   String? _selectedRuleId;
   List<SyncRuleModel> _folders = const <SyncRuleModel>[];
   List<GroupRuleViewModel> _groupRules = const <GroupRuleViewModel>[];
@@ -125,7 +126,7 @@ class _BackupScreenState extends State<BackupScreen> {
     widget.inspectRuleIdNotifier?.value = null;
     setState(() {
       _selectedRuleId = ruleId;
-      _subTab = 0;
+      _setSubTab(0);
     });
     final match = _folders.where((f) => f.ruleId == ruleId).firstOrNull;
     if (match != null) {
@@ -1031,14 +1032,20 @@ class _BackupScreenState extends State<BackupScreen> {
     if (oldWidget.subTabNotifier != widget.subTabNotifier) {
       oldWidget.subTabNotifier?.removeListener(_onExternalSubTab);
       widget.subTabNotifier?.addListener(_onExternalSubTab);
-      _subTab = widget.subTabNotifier?.value.clamp(0, 6) ?? _subTab;
+      _setSubTab(widget.subTabNotifier?.value.clamp(0, 6) ?? _subTab);
     }
+  }
+
+  void _setSubTab(int next) {
+    if (next == _subTab) return;
+    _subTabSlideDirection = next >= _subTab ? 1 : -1;
+    _subTab = next;
   }
 
   void _onExternalSubTab() {
     if (!mounted || widget.subTabNotifier == null) return;
     final next = widget.subTabNotifier!.value.clamp(0, 6);
-    if (next != _subTab) setState(() => _subTab = next);
+    if (next != _subTab) setState(() => _setSubTab(next));
   }
 
   @override
@@ -1062,7 +1069,7 @@ class _BackupScreenState extends State<BackupScreen> {
                 ],
                 onChanged: (value) {
                   if (value == null) return;
-                  setState(() => _subTab = value);
+                  setState(() => _setSubTab(value));
                   widget.subTabNotifier?.value = value;
                 },
               )),
@@ -1129,59 +1136,80 @@ class _BackupScreenState extends State<BackupScreen> {
 
   Widget _buildTasksTab(BuildContext context, bool isWide) {
     return SingleChildScrollView(
-      key: PageStorageKey('backup_$_subTab'),
+      key: const PageStorageKey<String>('backup-tasks'),
       primary: false,
       padding: EdgeInsets.all(WorkspaceSpacing.page(context)),
       child: NeuPageContainer(
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        NeuPageHeader(
-            title: isWide ? _sections[_subTab]! : null,
-            subtitle: switch (_subTab) {
-              2 => '为一组设备设置差异备份或单向镜像。',
-              3 => '设置主备份位置，也可在另一块盘上留一份副本。',
-              _ =>
-                '${_folders.where((f) => f.enabled).length} 个文件夹已启用 · 共 ${_folders.length} 个任务',
-            },
-            actions: [
-              if (_subTab == 0)
-                NeuButton(
-                    label: isWide ? '新建备份任务' : '新建任务',
-                    semanticLabel: '新建备份任务',
-                    icon: Icons.add_rounded,
-                    tone: NeuButtonTone.primary,
-                    onPressed: _openCreateTaskDialog)
-              else
-                IconButton(
-                    tooltip: '刷新',
-                    onPressed: _loading ? null : _loadData,
-                    icon: const Icon(Icons.refresh_rounded, size: 19)),
-            ]),
+        NeuMotionSwitcher(
+          child: KeyedSubtree(
+            key: ValueKey<int>(_subTab),
+            child: NeuPageHeader(
+                title: isWide ? _sections[_subTab]! : null,
+                subtitle: switch (_subTab) {
+                  2 => '为一组设备设置差异备份或单向镜像。',
+                  3 => '设置主备份位置，也可在另一块盘上留一份副本。',
+                  _ =>
+                    '${_folders.where((f) => f.enabled).length} 个文件夹已启用 · 共 ${_folders.length} 个任务',
+                },
+                actions: [
+                  if (_subTab == 0)
+                    NeuButton(
+                        label: isWide ? '新建备份任务' : '新建任务',
+                        semanticLabel: '新建备份任务',
+                        icon: Icons.add_rounded,
+                        tone: NeuButtonTone.primary,
+                        onPressed: _openCreateTaskDialog)
+                  else
+                    IconButton(
+                        tooltip: '刷新',
+                        onPressed: _loading ? null : _loadData,
+                        icon: const Icon(Icons.refresh_rounded, size: 19)),
+                ]),
+          ),
+        ),
         if (_viewSelector(isWide) case final selector?) ...[
           const SizedBox(height: 16),
-          selector,
+          KeyedSubtree(
+            key: const ValueKey<String>('backup-view-selector'),
+            child: selector,
+          ),
         ],
         const SizedBox(height: 20),
-        if (_subTab == 0) ...[
-          ValueListenableBuilder<SyncProgressEvent?>(
-            valueListenable: _latestSyncNotifier,
-            builder: (context, sync, _) =>
-                _buildBackupStatusCard(context, sync),
+        NeuSlideSwitcher(
+          key: const ValueKey<String>('backup-tasks-slide'),
+          direction: _subTabSlideDirection,
+          child: KeyedSubtree(
+            key: ValueKey<int>(_subTab),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                if (_subTab == 0) ...[
+                  ValueListenableBuilder<SyncProgressEvent?>(
+                    valueListenable: _latestSyncNotifier,
+                    builder: (context, sync, _) =>
+                        _buildBackupStatusCard(context, sync),
+                  ),
+                  const SizedBox(height: 18),
+                  _buildTaskListCard(context, isWide),
+                ] else if (_subTab == 2)
+                  _buildGroupRulesSection(context, isWide)
+                else if (_loading && !_hasLoadedOnce)
+                  const NeuSkeletonCard(rows: 3)
+                else if (_loadFailed)
+                  NeuEmptyState(
+                      icon: Icons.cloud_off_outlined,
+                      title: '无法读取备份目录',
+                      subtitle: '请检查本机服务后重试。',
+                      action:
+                          NeuButton(label: '重新加载', onPressed: _loadData))
+                else
+                  _buildStorageConfigCard(context, isWide),
+              ],
+            ),
           ),
-          const SizedBox(height: 18),
-          _buildTaskListCard(context, isWide),
-        ] else if (_subTab == 2)
-          _buildGroupRulesSection(context, isWide)
-        else if (_loading && !_hasLoadedOnce)
-          const NeuSkeletonCard(rows: 3)
-        else if (_loadFailed)
-          NeuEmptyState(
-              icon: Icons.cloud_off_outlined,
-              title: '无法读取备份目录',
-              subtitle: '请检查本机服务后重试。',
-              action: NeuButton(label: '重新加载', onPressed: _loadData))
-        else
-          _buildStorageConfigCard(context, isWide),
+        ),
       ])),
     );
   }

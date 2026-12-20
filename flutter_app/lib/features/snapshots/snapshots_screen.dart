@@ -78,6 +78,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
   static BitRotScrubResultModel? _sessionLastScrubResult;
 
   _SnapshotTab _activeTab = _SnapshotTab.timeline;
+  int _slideDirection = 1;
   List<VaultSummaryModel> _vaults = const <VaultSummaryModel>[];
   List<SnapshotSummaryModel> _snapshots = const <SnapshotSummaryModel>[];
   List<_RestoreRecord> get _restoreHistory => _sessionRestoreHistory;
@@ -131,7 +132,11 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
   void didUpdateWidget(covariant SnapshotsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.section != widget.section) {
-      _activeTab = _section(widget.section);
+      final next = _section(widget.section);
+      if (next != _activeTab) {
+        _slideDirection = next.index >= _activeTab.index ? 1 : -1;
+      }
+      _activeTab = next;
     }
   }
 
@@ -546,7 +551,7 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
         onPressed: _loading ? null : _loadData,
         icon: const Icon(Icons.refresh_rounded, size: 19));
     return SingleChildScrollView(
-      key: PageStorageKey('snapshots_${_activeTab.name}'),
+      key: const PageStorageKey<String>('snapshots'),
       primary: false,
       padding: widget.embedded
           ? EdgeInsets.zero
@@ -565,47 +570,72 @@ class _SnapshotsScreenState extends State<SnapshotsScreen>
                         value: e.key, label: e.value)
                 ],
                 onChanged: (value) {
-                  if (value != null) setState(() => _activeTab = value);
+                  if (value != null) {
+                    setState(() {
+                      if (value != _activeTab) {
+                        _slideDirection =
+                            value.index >= _activeTab.index ? 1 : -1;
+                      }
+                      _activeTab = value;
+                    });
+                  }
                 }),
             const SizedBox(height: 16),
           ],
-          Row(children: [
-            Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                  if (isWide && !widget.embedded)
-                    Text(titles[_activeTab]!,
-                        style: text.headlineSmall?.copyWith(
-                            fontWeight: FontWeight.w700, fontSize: 22)),
-                  if (isWide && !widget.embedded) const SizedBox(height: 5),
-                  Text(subtitle,
-                      style: text.bodySmall?.copyWith(
-                          color: NeuTheme.of(context).textSecondary)),
-                ])),
-            if (isWide && timeline) ...[
-              const SizedBox(width: 12),
-              SizedBox(width: 196, child: filter),
-            ],
-            if (isWide && timeline || _activeTab == _SnapshotTab.catalogArchive)
-              refresh,
-          ]),
+          NeuMotionSwitcher(
+            child: KeyedSubtree(
+              key: ValueKey<_SnapshotTab>(_activeTab),
+              child: Row(children: [
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                      if (isWide && !widget.embedded)
+                        Text(titles[_activeTab]!,
+                            style: text.headlineSmall?.copyWith(
+                                fontWeight: FontWeight.w700, fontSize: 22)),
+                      if (isWide && !widget.embedded) const SizedBox(height: 5),
+                      Text(subtitle,
+                          style: text.bodySmall?.copyWith(
+                              color: NeuTheme.of(context).textSecondary)),
+                    ])),
+                if (isWide && timeline) ...[
+                  const SizedBox(width: 12),
+                  SizedBox(width: 196, child: filter),
+                ],
+                if (isWide && timeline ||
+                    _activeTab == _SnapshotTab.catalogArchive)
+                  refresh,
+              ]),
+            ),
+          ),
           if (!isWide && timeline) ...[
             const SizedBox(height: 12),
             Row(children: [Expanded(child: filter), refresh]),
           ],
           if (widget.viewSelector case final selector?) ...[
             const SizedBox(height: 16),
-            selector
+            KeyedSubtree(
+              key: const ValueKey<String>('snapshots-view-selector'),
+              child: selector,
+            ),
           ],
           const SizedBox(height: 20),
-          switch (_activeTab) {
-            _SnapshotTab.timeline => _buildTimelineView(context, isWide),
-            _SnapshotTab.catalogArchive =>
-              _buildCatalogArchiveView(context, isWide),
-            _SnapshotTab.scrub => _buildScrubView(context),
-            _SnapshotTab.restoreHistory => _buildRestoreHistoryView(context),
-          }
+          NeuSlideSwitcher(
+            key: const ValueKey<String>('snapshots-content-slide'),
+            direction: _slideDirection,
+            child: KeyedSubtree(
+              key: ValueKey<_SnapshotTab>(_activeTab),
+              child: switch (_activeTab) {
+                _SnapshotTab.timeline => _buildTimelineView(context, isWide),
+                _SnapshotTab.catalogArchive =>
+                  _buildCatalogArchiveView(context, isWide),
+                _SnapshotTab.scrub => _buildScrubView(context),
+                _SnapshotTab.restoreHistory =>
+                  _buildRestoreHistoryView(context),
+              },
+            ),
+          )
         ],
       )),
     );
