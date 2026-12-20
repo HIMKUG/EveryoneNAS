@@ -272,8 +272,8 @@ class _LanVaultAppState extends State<LanVaultApp> {
 }
 
 /// 顶层工作区标签索引：
-/// - 桌面宽屏通顶侧栏按「总览 / 互联（设备、传输、远程桌面）/ 数据（存储、备份、历史版本）」组织 7 个固定入口，
-///   底部附服务状态脚标与独立设置目录（含返回工作台）；
+/// - 桌面宽屏通顶侧栏按「总览 / 互联（设备、传输、远程桌面）/ 数据（存储、备份、历史版本）/ 应用（文件与应用）」组织主导航，
+///   底部附服务状态脚标与独立设置目录（含返回工作台）；「文件与应用」与「设置」进入二级目录侧栏；
 /// - 移动端与窄窗保留 5 项底部主导航（总览 / 设备 / 备份 / 存储 / 传输），顶部提供全局搜索、日夜切换与设置入口；
 /// - 细分功能（设备组、添加设备、备份位置、恢复记录等）在各自工作区内以分段或侧滑抽屉展开。
 enum _ShellTab {
@@ -282,6 +282,7 @@ enum _ShellTab {
   backup,
   storage,
   transfer,
+  library,
   settings,
 }
 
@@ -420,18 +421,10 @@ class _LanVaultShellState extends State<LanVaultShell> {
     }
   }
 
-  void _openLibrary(int section, [String query = '']) {
-    Navigator.of(context).push(NeuSlidePageRoute<void>(
-      builder: (routeContext) => Material(
-          color: NeuTheme.of(routeContext).canvas,
-          child: Column(children: [
-            if (WindowChrome.isSupported)
-              const WindowsTitleBar(showRailSeam: false),
-            Expanded(
-                child: LibraryScreen(
-                    library: _library, section: section, query: query)),
-          ])),
-    ));
+  void _openLibrary(int section, {String query = ''}) {
+    _libraryQuery.value = query;
+    _librarySection.value = section;
+    _selectTab(_ShellTab.library);
   }
 
   static const List<_NavItem> _desktopDestinations = <_NavItem>[
@@ -471,6 +464,13 @@ class _LanVaultShellState extends State<LanVaultShell> {
       glyph: AppIconGlyph.transfer,
     ),
     _NavItem(
+      tab: _ShellTab.library,
+      label: '文件与应用',
+      icon: Icons.folder_outlined,
+      selectedIcon: Icons.folder_rounded,
+      glyph: AppIconGlyph.folder,
+    ),
+    _NavItem(
       tab: _ShellTab.settings,
       label: '设置',
       icon: Icons.settings_outlined,
@@ -480,7 +480,8 @@ class _LanVaultShellState extends State<LanVaultShell> {
   ];
 
   static final List<_NavItem> _mobileDestinations = _desktopDestinations
-      .where((item) => item.tab != _ShellTab.settings)
+      .where((item) =>
+          item.tab != _ShellTab.settings && item.tab != _ShellTab.library)
       .toList(growable: false);
 
   final GlobalKey _pagesStackKey = GlobalKey();
@@ -490,12 +491,17 @@ class _LanVaultShellState extends State<LanVaultShell> {
   final _settingsSection =
       ValueNotifier<SettingsSection>(SettingsSection.general);
   final ValueNotifier<int> _backupSubTabNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _librarySection = ValueNotifier<int>(0);
+  final ValueNotifier<String> _libraryQuery = ValueNotifier<String>('');
   final ValueNotifier<bool> _composerVisibleNotifier =
       ValueNotifier<bool>(true);
   final _roleMode = ValueNotifier<RoleMode>(RoleMode.dual);
   late List<Widget> _pages;
   _ShellTab _selectedTab = _ShellTab.dashboard;
-  _ShellTab _lastNonSettingsTab = _ShellTab.dashboard;
+  _ShellTab _lastPrimaryTab = _ShellTab.dashboard;
+
+  static bool _isSecondaryTab(_ShellTab tab) =>
+      tab == _ShellTab.settings || tab == _ShellTab.library;
   String? _activePairDialogRequestId;
   final Set<String> _handledPairRequestIds = <String>{};
 
@@ -522,7 +528,7 @@ class _LanVaultShellState extends State<LanVaultShell> {
     return <Widget>[
       DashboardScreen(
         bridge: bridge,
-        onOpenLibrary: _openLibrary,
+        onOpenLibrary: (section) => _openLibrary(section),
         onOpenSnapshots: () {
           _backupSubTabNotifier.value = 1;
           _selectTab(_ShellTab.backup);
@@ -572,6 +578,21 @@ class _LanVaultShellState extends State<LanVaultShell> {
         onOpenDeviceManager: _openDeviceManager,
         composerVisible: _composerVisibleNotifier,
       ),
+      ValueListenableBuilder<String>(
+        valueListenable: _libraryQuery,
+        builder: (context, query, _) => ValueListenableBuilder<int>(
+          valueListenable: _librarySection,
+          builder: (context, section, _) => LibraryScreen(
+            library: _library,
+            section: section,
+            query: query,
+            onSectionChanged: (value) {
+              _libraryQuery.value = '';
+              _librarySection.value = value;
+            },
+          ),
+        ),
+      ),
       ValueListenableBuilder<SettingsSection>(
         valueListenable: _settingsSection,
         builder: (context, section, _) => SettingsScreen(
@@ -589,6 +610,10 @@ class _LanVaultShellState extends State<LanVaultShell> {
   void _navigate(_ShellTab tab, int index) {
     if (tab == _ShellTab.devices) _deviceSection.value = index;
     if (tab == _ShellTab.backup) _backupSubTabNotifier.value = index;
+    if (tab == _ShellTab.library) {
+      _openLibrary(index);
+      return;
+    }
     if (tab == _ShellTab.settings) {
       _settingsSection.value = SettingsSection.values[index];
     }
@@ -603,8 +628,8 @@ class _LanVaultShellState extends State<LanVaultShell> {
     if (!mounted || result == null) return;
     switch (result) {
       case _SearchNavigateResult(:final destination):
-        if (destination.index < 0) {
-          _openLibrary(-destination.index - 1, destination.keywords);
+        if (destination.tab == _ShellTab.library) {
+          _openLibrary(destination.index, query: destination.query);
         } else {
           _navigate(destination.tab, destination.index);
         }
@@ -621,19 +646,17 @@ class _LanVaultShellState extends State<LanVaultShell> {
   }
 
   void _selectTab(_ShellTab tab) {
-    if (_selectedTab != _ShellTab.settings) {
-      _lastNonSettingsTab = _selectedTab;
+    if (!_isSecondaryTab(_selectedTab)) {
+      _lastPrimaryTab = _selectedTab;
     }
     if (_selectedTab == tab) return;
     setState(() => _selectedTab = tab);
     _composerVisibleNotifier.value = tab != _ShellTab.settings;
   }
 
-  void _toggleMobileSettings() {
+  void _toggleMobileSecondary() {
     _selectTab(
-      _selectedTab == _ShellTab.settings
-          ? _lastNonSettingsTab
-          : _ShellTab.settings,
+      _isSecondaryTab(_selectedTab) ? _lastPrimaryTab : _ShellTab.settings,
     );
   }
 
@@ -675,6 +698,8 @@ class _LanVaultShellState extends State<LanVaultShell> {
     _inspectBackupRuleId.dispose();
     _settingsSection.dispose();
     _backupSubTabNotifier.dispose();
+    _librarySection.dispose();
+    _libraryQuery.dispose();
     _composerVisibleNotifier.dispose();
     _roleMode.dispose();
     super.dispose();
@@ -939,8 +964,9 @@ class _LanVaultShellState extends State<LanVaultShell> {
                 device: _deviceSection,
                 backup: _backupSubTabNotifier,
                 settings: _settingsSection,
+                library: _librarySection,
                 onNavigate: _navigate,
-                onBack: _toggleMobileSettings,
+                onBack: _toggleMobileSecondary,
                 onSearch: _search,
                 selectedTab: _selectedTab,
                 showBrandHeader: !hasCustomChrome,
@@ -952,11 +978,17 @@ class _LanVaultShellState extends State<LanVaultShell> {
           )
         : Column(
             children: <Widget>[
-              _MobileTopBar(
-                title: _titleForTab(_selectedTab),
-                inSettings: _selectedTab == _ShellTab.settings,
-                onSearch: _search,
-                onToggleSettings: _toggleMobileSettings,
+              ValueListenableBuilder<int>(
+                valueListenable: _librarySection,
+                builder: (context, librarySection, _) => _MobileTopBar(
+                  title: _selectedTab == _ShellTab.library
+                      ? sections.keys.elementAt(
+                          librarySection.clamp(0, sections.length - 1))
+                      : _titleForTab(_selectedTab),
+                  inSecondary: _isSecondaryTab(_selectedTab),
+                  onSearch: _search,
+                  onToggleSettings: _toggleMobileSecondary,
+                ),
               ),
               Expanded(
                 child: _buildPageStack(),
@@ -1001,13 +1033,13 @@ class _LanVaultShellState extends State<LanVaultShell> {
 class _MobileTopBar extends StatelessWidget {
   const _MobileTopBar({
     required this.title,
-    required this.inSettings,
+    required this.inSecondary,
     required this.onSearch,
     required this.onToggleSettings,
   });
 
   final String title;
-  final bool inSettings;
+  final bool inSecondary;
   final VoidCallback onSearch;
   final VoidCallback onToggleSettings;
 
@@ -1120,9 +1152,9 @@ class _MobileTopBar extends StatelessWidget {
           SizedBox(width: compact ? 6 : 8),
           Semantics(
             button: true,
-            label: inSettings ? '返回' : '打开设置',
+            label: inSecondary ? '返回' : '打开设置',
             child: Tooltip(
-              message: inSettings ? '返回工作台' : '打开设置',
+              message: inSecondary ? '返回工作台' : '打开设置',
               child: InkWell(
                 onTap: onToggleSettings,
                 borderRadius:
@@ -1131,10 +1163,10 @@ class _MobileTopBar extends StatelessWidget {
                   width: NeuTokens.minMobileTouchTarget,
                   height: NeuTokens.minMobileTouchTarget,
                   decoration: BoxDecoration(
-                    color: inSettings ? neu.accentSoft : neu.surface,
+                    color: inSecondary ? neu.accentSoft : neu.surface,
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: inSettings
+                      color: inSecondary
                           ? neu.accent.withValues(alpha: 0.35)
                           : neu.hairlineBorder,
                     ),
@@ -1142,10 +1174,10 @@ class _MobileTopBar extends StatelessWidget {
                   ),
                   child: Center(
                     child: AppSvgIcon(
-                      inSettings ? AppIconGlyph.back : AppIconGlyph.settings,
+                      inSecondary ? AppIconGlyph.back : AppIconGlyph.settings,
                       size: 19,
-                      color: inSettings ? neu.accent : neu.textPrimary,
-                      active: inSettings,
+                      color: inSecondary ? neu.accent : neu.textPrimary,
+                      active: inSecondary,
                     ),
                   ),
                 ),

@@ -10,6 +10,7 @@ import 'package:lanvault_app/bridge/lanvault_bridge.dart';
 import 'package:lanvault_app/bridge/system_env_helper.dart';
 import 'package:lanvault_app/features/backup/backup_screen.dart';
 import 'package:lanvault_app/features/dashboard/dashboard_screen.dart';
+import 'package:lanvault_app/features/library/library_screen.dart';
 import 'package:lanvault_app/features/settings/settings_screen.dart';
 import 'package:lanvault_app/features/snapshots/snapshots_screen.dart';
 import 'package:lanvault_app/main.dart';
@@ -437,7 +438,7 @@ void main() {
     await tester.pumpWidget(LanVaultApp(bridge: bridge, appearance: appearance));
     await tester.pumpAndSettle();
 
-    for (final hint in <String>['互联', '数据']) {
+    for (final hint in <String>['互联', '数据', '应用']) {
       final hintFinder = find.text(hint);
       expect(hintFinder, findsOneWidget);
       final textWidget = tester.widget<Text>(hintFinder);
@@ -477,6 +478,7 @@ void main() {
       'nav-storage-0',
       'nav-backup-0',
       'nav-backup-1',
+      'nav-library-0',
     ]) {
       final item = find.byKey(ValueKey<String>(key));
       final label = find.descendant(
@@ -486,7 +488,158 @@ void main() {
       expect(tester.getRect(label.first).left, closeTo(labelLeft, 0.5),
           reason: '$key label should share vertical track with 设备');
     }
-    expect(find.byType(NavRailItem), findsAtLeastNWidgets(8));
+    expect(find.byType(NavRailItem), findsAtLeastNWidgets(9));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('library tab uses secondary rail sections and back returns',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    final ffi = _RedesignFfi();
+    final bridge = LanVaultBridge(rustFfi: ffi);
+    addTearDown(bridge.dispose);
+    final appearance = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+    );
+    addTearDown(appearance.dispose);
+
+    await tester.pumpWidget(LanVaultApp(bridge: bridge, appearance: appearance));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey<String>('nav-library-0')));
+    await tester.pumpAndSettle();
+    expect(find.byType(LibraryScreen), findsOneWidget);
+    expect(
+      tester.widget<LibraryScreen>(find.byType(LibraryScreen)).section,
+      0,
+    );
+    for (var i = 0; i < sections.length; i++) {
+      expect(find.byKey(ValueKey<String>('nav-library-$i')), findsOneWidget);
+    }
+    for (final group in <String>['文件与媒体', '协作与同步', '存储与运维']) {
+      expect(find.text(group), findsOneWidget);
+    }
+
+    await tester.tap(find.byKey(const ValueKey<String>('nav-library-6')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<LibraryScreen>(find.byType(LibraryScreen)).section,
+      6,
+    );
+
+    await tester.tap(find.textContaining('返回工作台').first);
+    await tester.pumpAndSettle();
+    expect(find.byType(LibraryScreen), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('nav-dashboard-0')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('search jumps into library section and passes file query',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 850);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    final ffi = _RedesignFfi();
+    final bridge = LanVaultBridge(rustFfi: ffi);
+    addTearDown(bridge.dispose);
+    final appearance = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+    );
+    addTearDown(appearance.dispose);
+
+    await tester.pumpWidget(LanVaultApp(bridge: bridge, appearance: appearance));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('搜索功能或设备'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(NeuDialog),
+        matching: find.byType(TextField),
+      ),
+      '版本对比',
+    );
+    await tester.pumpAndSettle();
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<LibraryScreen>(find.byType(LibraryScreen)).section,
+      6,
+    );
+
+    await tester.tap(find.text('搜索功能或设备'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(NeuDialog),
+        matching: find.byType(TextField),
+      ),
+      '项目',
+    );
+    await tester.pumpAndSettle();
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    final library = tester.widget<LibraryScreen>(find.byType(LibraryScreen));
+    expect(library.section, 0);
+    expect(library.query, '项目');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mobile opens library through directory dialog and popup menu',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    final ffi = _RedesignFfi();
+    final bridge = LanVaultBridge(rustFfi: ffi);
+    addTearDown(bridge.dispose);
+    final appearance = AppearanceController.memory(
+      themeMode: ThemeModePreference.light,
+    );
+    addTearDown(appearance.dispose);
+
+    await tester.pumpWidget(LanVaultApp(bridge: bridge, appearance: appearance));
+    await tester.pumpAndSettle();
+
+    expect(find.text('文件中心'), findsNothing);
+    await tester.tap(find.text('全部应用'));
+    await tester.pumpAndSettle();
+    expect(find.text('文件与应用中心'), findsOneWidget);
+    await tester.tap(find.text('版本对比'));
+    await tester.pumpAndSettle();
+    expect(find.byType(LibraryScreen), findsOneWidget);
+    expect(
+      tester.widget<LibraryScreen>(find.byType(LibraryScreen)).section,
+      6,
+    );
+    expect(find.byKey(const ValueKey<String>('workspace-rail')), findsNothing);
+    expect(find.byTooltip('全部应用'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('全部应用'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('文件中心').last, warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<LibraryScreen>(find.byType(LibraryScreen)).section,
+      0,
+    );
     expect(tester.takeException(), isNull);
   });
 

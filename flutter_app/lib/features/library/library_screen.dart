@@ -60,10 +60,15 @@ IconData symbol(Entry f) => switch (f.category) {
 
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen(
-      {super.key, required this.library, this.section = 0, this.query = ''});
+      {super.key,
+      required this.library,
+      this.section = 0,
+      this.query = '',
+      this.onSectionChanged});
   final Library library;
   final int section;
   final String query;
+  final ValueChanged<int>? onSectionChanged;
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
 }
@@ -146,6 +151,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
         selected.clear();
         if (scroll.hasClients) scroll.jumpTo(0);
       });
+
+  void selectSection(int index) {
+    jump(index);
+    widget.onSectionChanged?.call(index);
+  }
   Future<String?> choose(String heading, Iterable<String> values,
       {String? note}) async {
     final list = values.toList();
@@ -507,7 +517,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 PopupMenuButton<int>(
                     icon: const Icon(Icons.apps_rounded),
                     tooltip: '全部应用',
-                    onSelected: jump,
+                    onSelected: selectSection,
                     itemBuilder: (_) => [
                           for (final (i, k) in sections.keys.indexed)
                             CheckedPopupMenuItem(
@@ -521,33 +531,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         ]),
             ]),
             body: SafeArea(
-                child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                  if (wide)
-                    Material(
-                        color: n.chromeSurface,
-                        child: SizedBox(
-                            width: NeuTokens.railWidth,
-                            child: ListView(
-                                padding: const EdgeInsets.all(12),
-                                children: [
-                                  for (final (i, k) in sections.keys.indexed)
-                                    ListTile(
-                                        shape: RoundedRectangleBorder(
-                                            borderRadius:
-                                                BorderRadius.circular(10)),
-                                        leading: Icon(sections[k], size: 19),
-                                        title: Text(k),
-                                        selected: i == tab,
-                                        selectedColor: n.accent,
-                                        selectedTileColor:
-                                            n.accent.withValues(alpha: .10),
-                                        onTap: () => jump(i))
-                                ]))),
-                  if (wide) const VerticalDivider(width: 1),
-                  Expanded(
-                      child: Padding(
+                child: Padding(
                           padding:
                               EdgeInsets.symmetric(horizontal: wide ? 28 : 14),
                           child: NeuPageContainer(
@@ -611,7 +595,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                                     const SizedBox(height: 20),
                                                     FilledButton(
                                                         onPressed: () =>
-                                                            jump(0),
+                                                            selectSection(0),
                                                         child: const Text(
                                                             '前往文件中心'))
                                                   ]))
@@ -677,8 +661,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                               item(list[i], selecting)),
                                     const SliverToBoxAdapter(
                                         child: SizedBox(height: 52))
-                                  ]))))
-                ])));
+                                  ])))));
       });
 }
 

@@ -581,40 +581,18 @@ class _DashboardScreenState extends State<DashboardScreen>
                           ),
                         ],
                       ),
-                      if (widget.onOpenLibrary != null)
+                      if (!desktop && widget.onOpenLibrary != null)
                         Padding(
                           padding: const EdgeInsets.only(top: 12),
-                          child: Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: <Widget>[
-                              for (final (i, item) in const <(String, int, AppIconGlyph)>[
-                                ('文件中心', 0, AppIconGlyph.folder),
-                                ('电视与投屏', 1, AppIconGlyph.remoteDesktop),
-                                ('影音阅读', 2, AppIconGlyph.overview),
-                                ('AI 检索 · 延期', 3, AppIconGlyph.search),
-                                ('家庭分享', 4, AppIconGlyph.transfer),
-                                ('同步与下载', 5, AppIconGlyph.backup),
-                                ('云盘', 10, AppIconGlyph.storage),
-                              ].indexed)
-                                if (desktop || i < 3)
-                                  NeuButton(
-                                    size: ControlSize.small,
-                                    tone: NeuButtonTone.neutral,
-                                    glyph: item.$3,
-                                    label: item.$1,
-                                    onPressed: () =>
-                                        widget.onOpenLibrary!(item.$2),
-                                  ),
-                              if (!desktop)
-                                NeuButton(
-                                  size: ControlSize.small,
-                                  tone: NeuButtonTone.neutral,
-                                  glyph: AppIconGlyph.more,
-                                  label: '更多应用',
-                                  onPressed: _openLibraryDirectoryDialog,
-                                ),
-                            ],
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: NeuButton(
+                              size: ControlSize.small,
+                              tone: NeuButtonTone.neutral,
+                              glyph: AppIconGlyph.more,
+                              label: '全部应用',
+                              onPressed: _openLibraryDirectoryDialog,
+                            ),
                           ),
                         ),
                       if (_loadFailed) ...<Widget>[

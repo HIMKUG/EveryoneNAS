@@ -17,6 +17,7 @@ class _Destination {
     this.glyph,
     this.group, [
     this.keywords = '',
+    this.query = '',
   ]);
   final _ShellTab tab;
   final int index;
@@ -25,6 +26,7 @@ class _Destination {
   final AppIconGlyph glyph;
   final String group;
   final String keywords;
+  final String query;
 }
 
 const _destinations = [
@@ -91,6 +93,15 @@ const _destinations = [
     '数据',
     '快照 恢复',
   ),
+  _Destination(
+    _ShellTab.library,
+    0,
+    '文件与应用',
+    Icons.folder_open_rounded,
+    AppIconGlyph.folder,
+    '应用',
+    '全部应用',
+  ),
 ];
 
 const _additional = [
@@ -156,6 +167,43 @@ const _additional = [
     AppIconGlyph.history,
     '历史版本',
   ),
+];
+
+AppIconGlyph _libraryGlyph(int sectionIndex) {
+  return switch (sectionIndex) {
+    0 => AppIconGlyph.folder,
+    1 => AppIconGlyph.remoteDesktop,
+    2 => AppIconGlyph.overview,
+    3 => AppIconGlyph.search,
+    4 => AppIconGlyph.transfer,
+    5 => AppIconGlyph.backup,
+    6 => AppIconGlyph.history,
+    7 => AppIconGlyph.storage,
+    8 => AppIconGlyph.more,
+    9 => AppIconGlyph.schedule,
+    10 => AppIconGlyph.storage,
+    11 => AppIconGlyph.more,
+    12 => AppIconGlyph.devices,
+    _ => AppIconGlyph.folder,
+  };
+}
+
+String _libraryGroup(int index) => switch (index) {
+      <= 3 => '文件与媒体',
+      <= 6 => '协作与同步',
+      _ => '存储与运维',
+    };
+
+final _libraryEntries = [
+  for (final (i, k) in sections.keys.indexed)
+    _Destination(
+      _ShellTab.library,
+      i,
+      k,
+      sections[k]!,
+      _libraryGlyph(i),
+      _libraryGroup(i),
+    ),
 ];
 
 AppIconGlyph _settingsGlyph(SettingsSection section) => switch (section) {
@@ -349,21 +397,6 @@ class _WorkspaceSearchState extends State<_WorkspaceSearch> {
     }
   }
 
-  AppIconGlyph _libraryGlyph(int sectionIndex) {
-    return switch (sectionIndex) {
-      0 => AppIconGlyph.folder,
-      1 => AppIconGlyph.overview,
-      2 => AppIconGlyph.remoteDesktop,
-      3 => AppIconGlyph.search,
-      4 => AppIconGlyph.transfer,
-      5 => AppIconGlyph.backup,
-      6 => AppIconGlyph.history,
-      7 => AppIconGlyph.storage,
-      8 => AppIconGlyph.more,
-      _ => AppIconGlyph.schedule,
-    };
-  }
-
   List<_SearchEntry> _buildEntries() {
     final peers = widget.bridge.pairedPeersNotifier.value
         .where((peer) => [peer.deviceName, peer.deviceId, peer.ip ?? '']
@@ -372,6 +405,7 @@ class _WorkspaceSearchState extends State<_WorkspaceSearch> {
             .contains(_query))
         .toList(growable: false);
     final workspaces = [..._destinations, ..._additional]
+        .where((entry) => entry.tab != _ShellTab.library)
         .where((entry) => [entry.label, entry.group, entry.keywords]
             .join(' ')
             .toLowerCase()
@@ -391,13 +425,13 @@ class _WorkspaceSearchState extends State<_WorkspaceSearch> {
       for (final (i, k) in sections.keys.indexed)
         if (_query.isNotEmpty && k.contains(_query))
           _SearchEntry.destination(
-              _Destination(_ShellTab.dashboard, -1 - i, k, sections[k]!,
+              _Destination(_ShellTab.library, i, k, sections[k]!,
                   _libraryGlyph(i), '应用'),
               '应用'),
       if (_query.isNotEmpty)
         _SearchEntry.destination(
-            _Destination(_ShellTab.dashboard, -1, '搜索文件 · $_query',
-                Icons.search, AppIconGlyph.search, '文件', _query),
+            _Destination(_ShellTab.library, 0, '搜索文件 · $_query',
+                Icons.search, AppIconGlyph.search, '文件', '', _query),
             '文件'),
     ];
   }
@@ -740,6 +774,7 @@ class _DesktopNavRail extends StatelessWidget {
     required this.device,
     required this.backup,
     required this.settings,
+    required this.library,
     required this.selectedTab,
     required this.showBrandHeader,
     required this.onNavigate,
@@ -752,6 +787,7 @@ class _DesktopNavRail extends StatelessWidget {
   final ValueNotifier<int> device;
   final ValueNotifier<int> backup;
   final ValueNotifier<SettingsSection> settings;
+  final ValueNotifier<int> library;
   final _ShellTab selectedTab;
   final bool showBrandHeader;
   final void Function(_ShellTab, int) onNavigate;
@@ -762,7 +798,13 @@ class _DesktopNavRail extends StatelessWidget {
   Widget build(BuildContext context) {
     final neu = NeuTheme.of(context);
     final inSettings = selectedTab == _ShellTab.settings;
-    final entries = inSettings ? _preferences : _destinations;
+    final inLibrary = selectedTab == _ShellTab.library;
+    final inSecondary = inSettings || inLibrary;
+    final entries = inSettings
+        ? _preferences
+        : inLibrary
+            ? _libraryEntries
+            : _destinations;
     return Container(
       key: const ValueKey('workspace-rail'),
       width: NeuTokens.railWidth,
@@ -790,20 +832,21 @@ class _DesktopNavRail extends StatelessWidget {
             _SearchButton(onTap: onSearch),
             const SizedBox(height: 12),
           ],
-          if (inSettings) ...<Widget>[
+          if (inSecondary) ...<Widget>[
             _RailBackButton(onTap: onBack),
             const SizedBox(height: 14),
           ],
           Expanded(
             child: ListenableBuilder(
               listenable: Listenable.merge(
-                [device, backup, settings, bridge.pairedPeersNotifier],
+                [device, backup, settings, library, bridge.pairedPeersNotifier],
               ),
               builder: (context, _) {
                 final index = switch (selectedTab) {
                   _ShellTab.devices => device.value == 3 ? 3 : 0,
                   _ShellTab.backup => [1, 4, 6].contains(backup.value) ? 1 : 0,
                   _ShellTab.settings => settings.value.index,
+                  _ShellTab.library => library.value,
                   _ => 0,
                 };
                 final selected =
@@ -811,13 +854,13 @@ class _DesktopNavRail extends StatelessWidget {
                         ? _ShellTab.storage
                         : selectedTab;
                 return SingleChildScrollView(
-                  key: PageStorageKey('navigation-$inSettings'),
+                  key: PageStorageKey('navigation-${selectedTab.name}'),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
                       for (final (i, item) in entries.indexed) ...<Widget>[
                         if (i == 0
-                            ? inSettings
+                            ? inSecondary
                             : entries[i - 1].group != item.group)
                           _NavGroupHeader(item.group, isFirst: i == 0),
                         Padding(
@@ -845,7 +888,7 @@ class _DesktopNavRail extends StatelessWidget {
               },
             ),
           ),
-          if (!inSettings) ...<Widget>[
+          if (!inSecondary) ...<Widget>[
             // 底部服务状态条：与主导航栏目区隔，清晰表达当前本机服务实况，
             // 点击直达「设置 > 服务与诊断」排查或重启。
             ListenableBuilder(
