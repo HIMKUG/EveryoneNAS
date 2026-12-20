@@ -1042,6 +1042,9 @@ class NeuAnimatedExpand extends StatelessWidget {
 ///
 /// 动画只执行一次，父级轮询刷新重建时保持最终状态，不会反复闪烁；
 /// 开启系统「减弱动态效果」时直接返回 child。
+/// 错峰计时从挂载后的首帧呈现完毕才开始：进入新页面/二级目录的那一帧往往同时承担
+/// 新页面首次构建（如 LibraryScreen），若在 build 期间就启动计时，帧耗时超过
+/// 错峰总延迟时所有定时器会同时到期、错峰塌缩成一次性淡入。
 class NeuStaggeredFadeIn extends StatefulWidget {
   const NeuStaggeredFadeIn({
     super.key,
@@ -1063,14 +1066,17 @@ class _NeuStaggeredFadeInState extends State<NeuStaggeredFadeIn> {
   @override
   void initState() {
     super.initState();
-    final delay = NeuMotion.staggerDelay(widget.index);
-    if (delay == Duration.zero) {
-      _visible = true;
-    } else {
-      _delayTimer = Timer(delay, () {
-        if (mounted) setState(() => _visible = true);
-      });
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final delay = NeuMotion.staggerDelay(widget.index);
+      if (delay == Duration.zero) {
+        setState(() => _visible = true);
+      } else {
+        _delayTimer = Timer(delay, () {
+          if (mounted) setState(() => _visible = true);
+        });
+      }
+    });
   }
 
   @override

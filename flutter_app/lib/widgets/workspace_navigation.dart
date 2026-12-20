@@ -833,7 +833,13 @@ class _DesktopNavRail extends StatelessWidget {
             const SizedBox(height: 12),
           ],
           if (inSecondary) ...<Widget>[
-            _RailBackButton(onTap: onBack),
+            // 每次进入二级目录（设置 / 文件与应用）按 PageStorageKey 重建子树，
+            // 返回按钮与下方条目统一按从上到下的顺序错峰浮现；目录内切换条目只重建选中态，不重播。
+            NeuStaggeredFadeIn(
+              key: ValueKey('rail-secondary-${selectedTab.name}'),
+              index: 0,
+              child: _RailBackButton(onTap: onBack),
+            ),
             const SizedBox(height: 14),
           ],
           Expanded(
@@ -853,36 +859,54 @@ class _DesktopNavRail extends StatelessWidget {
                     selectedTab == _ShellTab.backup && backup.value == 5
                         ? _ShellTab.storage
                         : selectedTab;
+                // 二级目录下按分组标题 + 条目的实际渲染顺序连续编号（返回按钮占 0），
+                // 使整列一个接一个浮现；主导航不包动画。
+                var revealIndex = 1;
+                Widget reveal(Widget child) {
+                  if (!inSecondary) return child;
+                  return NeuStaggeredFadeIn(
+                    index: revealIndex++,
+                    child: child,
+                  );
+                }
+
+                final rows = <Widget>[];
+                for (final (i, item) in entries.indexed) {
+                  if (i == 0
+                      ? inSecondary
+                      : entries[i - 1].group != item.group) {
+                    rows.add(
+                      reveal(
+                        _NavGroupHeader(item.group, isFirst: i == 0),
+                      ),
+                    );
+                  }
+                  rows.add(
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 3),
+                      child: reveal(
+                        NavRailItem(
+                          key: ValueKey('nav-${item.tab.name}-${item.index}'),
+                          label: item.label,
+                          icon: item.icon,
+                          selectedIcon: item.icon,
+                          svgGlyph: item.glyph,
+                          selected: item.tab == selected && item.index == index,
+                          count: item.tab == _ShellTab.devices && item.index == 0
+                              ? bridge.pairedPeersNotifier.value.length
+                              : null,
+                          countUnit: ' 台',
+                          onTap: () => onNavigate(item.tab, item.index),
+                        ),
+                      ),
+                    ),
+                  );
+                }
                 return SingleChildScrollView(
                   key: PageStorageKey('navigation-${selectedTab.name}'),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      for (final (i, item) in entries.indexed) ...<Widget>[
-                        if (i == 0
-                            ? inSecondary
-                            : entries[i - 1].group != item.group)
-                          _NavGroupHeader(item.group, isFirst: i == 0),
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 3),
-                          child: NavRailItem(
-                            key: ValueKey('nav-${item.tab.name}-${item.index}'),
-                            label: item.label,
-                            icon: item.icon,
-                            selectedIcon: item.icon,
-                            svgGlyph: item.glyph,
-                            selected:
-                                item.tab == selected && item.index == index,
-                            count:
-                                item.tab == _ShellTab.devices && item.index == 0
-                                    ? bridge.pairedPeersNotifier.value.length
-                                    : null,
-                            countUnit: ' 台',
-                            onTap: () => onNavigate(item.tab, item.index),
-                          ),
-                        ),
-                      ],
-                    ],
+                    children: rows,
                   ),
                 );
               },
