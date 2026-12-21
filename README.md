@@ -139,7 +139,7 @@ EveryoneNAS 走的是第四条路：**用你已有的设备做存储，用零知
 ### 🖥 三形态一体
 - Windows：Session 0 系统服务 + 防火墙自动放行
 - Android：Kotlin 保活层 + JNI 直连 Rust
-- Web：零构建依赖的纯静态管理台，被 Rust 静态内嵌
+- Web：原 `web-ui` 纯静态管理台已于 v0.2.2 归档至 `archive/web-ui-2026-11-26/`，服务端仅保留 `/api/*` 与 `/ws` 接口
 
 </td>
 </tr>
@@ -414,7 +414,9 @@ EveryoneNAS 假定：**局域网是不可信的**。同网段的任何设备都�
 <img src="docs/promo/07-web-console.png" alt="新拟态深色管理台：状态胶囊、存储环、增长柱状、快照时间线" width="720" />
 </div>
 
-`web-ui/` 是一个**零构建步骤**的静态站点：没有 npm、没有打包器、没有 node_modules。Rust 的 `static-serve` 在编译期把全部 HTML/CSS/JS 压缩并嵌入二进制，服务端不需要附带任何静态文件目录。
+> **已归档（v0.2.2）**：原 `web-ui/` 静态管理台已归档至 `archive/web-ui-2026-11-26/`，不再由 `static-serve` 编入服务端二进制。以下设计说明仅作历史记录保留；服务端当前仅提供 `/api/*` 与 `/ws` 接口，请使用 Flutter 客户端或直接调用 API。
+
+`web-ui/` 原是一个**零构建步骤**的静态站点：没有 npm、没有打包器、没有 node_modules。
 
 ### 设计语言：可访问新拟态
 
@@ -606,7 +608,7 @@ R8 Full Mode 下用 `proguard-rules.pro` 严格保留全部 JNI 方法、AIDL �
 
 | 文件 | 体积 |
 | :--- | ---: |
-| `lanvault-server.exe`（含内嵌 Web UI） | 4.8 MB |
+| `lanvault-server.exe`（无内嵌 Web UI） | 4.8 MB |
 | `lanvault-win-svc.exe` | 5.0 MB |
 | `lanvault_ffi.dll` | 7.0 MB |
 | `EveryoneNAS-1.0.0-arm64-v8a.apk` | 23.1 MB |
@@ -653,9 +655,11 @@ cargo test --workspace
 
 | 文件 | 说明 |
 | :--- | :--- |
-| `target/release/lanvault-server.exe` | 独立服务端（含内嵌 Web UI） |
+| `target/release/lanvault-server.exe` | 独立服务端（仅 `/api/*` 与 `/ws`，不含已归档的 Web UI） |
 | `target/release/lanvault-win-svc.exe` | Windows 服务宿主 |
-| `target/release/lanvault_ffi.dll` | Flutter / C 调用动态库 |
+| `target/release/lanvault_ffi.dll` | Flutter / C 调用动态库（使用 `--target x86_64-pc-windows-msvc` 时位于 `target/x86_64-pc-windows-msvc/release/lanvault_ffi.dll`） |
+
+> 发行脚本 `scripts/build_windows_release.ps1` 显式传入 `--target x86_64-pc-windows-msvc`，产物位于 `target/x86_64-pc-windows-msvc/release/`。`flutter_app/windows/CMakeLists.txt` 会优先查找该目录，未命中时回退至 `target/release/`。
 
 ### 3. 启动服务端
 
@@ -678,7 +682,7 @@ copy .env.example .env
 }
 ```
 
-浏览器打开 `http://<局域网IP>:7842/index.html`，用 `web_password` 登录。
+原 `web-ui` 已于 v0.2.2 归档，服务端不再提供 `index.html` 页面；请使用 Flutter 客户端连接该地址与端口，或通过 `POST /api/auth/login`（使用 `web_password`）等 `/api/*` 与 `/ws` 接口访问。
 
 ### 4. 一键发行脚本
 
@@ -746,7 +750,7 @@ EveryoneNAS/
 │   │       ├── scrub.rs            多线程巡检与自愈
 │   │       ├── gc.rs               GFS 保留与引用计数回收
 │   │       ├── auth.rs             Argon2id + 会话 + 防爆破
-│   │       ├── web/mod.rs          Axum 路由、WS、静态资源内嵌
+│   │       ├── web/mod.rs          Axum 路由与 WS（无内嵌静态资源）
 │   │       ├── web/debug_routes.rs 诊断端点
 │   │       └── main.rs             CLI 入口 + 退出码约定
 │   ├── lanvault-client/
@@ -766,11 +770,7 @@ EveryoneNAS/
 │           ├── main.rs             SCM 服务循环
 │           ├── firewall.rs         防火墙规则
 │           └── volume_guid.rs      Volume GUID 解析
-├── web-ui/
-│   ├── index.html                  单页管理台
-│   ├── css/neumorphism-tokens.css  设计 token
-│   ├── css/dashboard.css           布局与组件
-│   └── js/{api,app,ws,timeline,qr}.js
+├── web-ui/                         （已于 v0.2.2 归档至 archive/web-ui-2026-11-26/，本地忽略目录）
 ├── flutter_app/
 │   ├── lib/
 │   │   ├── main.dart               应用外壳与三态导航
@@ -800,12 +800,12 @@ EveryoneNAS/
 | Lint | `cargo clippy --workspace --all-targets` | ✅ 0 warning |
 | 单元测试 | `cargo test --workspace` | ✅ 12 passed / 0 failed |
 | 发布构建 | `cargo build --workspace --release` | ✅ 4.8 MB / 5.0 MB / 7.0 MB |
-| JS 语法 | `node --check web-ui/js/*.js` | ✅ 5/5 通过 |
+| JS 语法（归档前记录） | `node --check web-ui/js/*.js` | ✅ 5/5 通过（v0.2.2 归档前） |
 | Flutter 静态分析 | `flutter analyze` | ✅ No issues found |
 | Flutter Windows 构建 | `flutter build windows --release` | ✅ 实机启动无 panic |
 | Flutter Android 构建 | `flutter build apk --release` | ✅ 23.1 MB，含 `lib/arm64-v8a/liblanvault_ffi.so` |
 | Android 交叉编译 | `cargo build --target aarch64-linux-android` | ✅ 0 warning，JNI/ABI 符号齐全 |
-| 真实启动冒烟 | 启动服务端 → 静态页 + 登录 + 遥测 | ✅ HTTP 200 / 认证成功 / 状态 JSON 正确 |
+| 真实启动冒烟（归档前记录） | 启动服务端 → 静态页 + 登录 + 遥测 | ✅ HTTP 200 / 认证成功 / 状态 JSON 正确（v0.2.2 归档前） |
 
 冒烟测试实测响应：
 
