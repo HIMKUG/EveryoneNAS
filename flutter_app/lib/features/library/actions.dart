@@ -15,12 +15,11 @@ extension _FileActions on _LibraryScreenState {
 
     final buttons = <Widget>[
       if (tab == 6) ...[
-        action('选择版本对比', Icons.difference_outlined, compare, primary: true),
+        action('选择版本对比', Icons.difference_outlined, compare),
         action('抽样恢复校验', Icons.fact_check_outlined, drill),
         action('本机快照保护', Icons.lock_clock_outlined, hold),
       ] else ...[
-        action('收录文件夹', Icons.create_new_folder_outlined, addFolder,
-            primary: true),
+        action('收录文件夹', Icons.create_new_folder_outlined, addFolder),
         if (tab == 0) ...[
           action('浏览目录', Icons.account_tree_outlined, browse),
           action('检测重复', Icons.copy_all_outlined, () => duplicates(false)),
@@ -48,7 +47,7 @@ extension _FileActions on _LibraryScreenState {
             tvSelection = visibleSelection.isEmpty
                 ? null
                 : list.where((e) => selected.contains(e.path)).toList();
-            jump(1);
+            selectSection(1);
           }),
           action('系列 / 歌单', Icons.library_music_outlined, group),
           action('匹配本地海报', Icons.movie_outlined, matchPosters),
@@ -163,8 +162,7 @@ extension _FileActions on _LibraryScreenState {
                   size: 20)),
         if (visibleSelection.isNotEmpty)
           action('操作 ${visibleSelection.length} 项', Icons.more_horiz,
-              () => actions(visibleSelection),
-              primary: true),
+              () => actions(visibleSelection)),
         if (folder.isNotEmpty || album.isNotEmpty)
           InputChip(
               label: Text(album.isEmpty ? p.basename(folder) : album),
@@ -389,11 +387,11 @@ extension _FileActions on _LibraryScreenState {
             await lib.television.close();
           }
           tvSelection = List.of(entries);
-          jump(1);
+          selectSection(1);
           return;
         case '授权插件':
           pluginSelection = List.of(entries);
-          jump(11);
+          selectSection(11);
           return;
         case '文件信息':
         case '照片信息':

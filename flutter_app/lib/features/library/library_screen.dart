@@ -101,11 +101,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void didUpdateWidget(LibraryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.section != oldWidget.section ||
-        widget.library != oldWidget.library) {
+    if (widget.library != oldWidget.library) {
       jump(widget.section);
       query.text = widget.query;
-      if (widget.library != oldWidget.library) unawaited(run(lib.refresh));
+      unawaited(run(lib.refresh));
+    } else if (widget.section != oldWidget.section && widget.section != tab) {
+      jump(widget.section);
+      query.text = widget.query;
     } else if (widget.query != oldWidget.query) {
       query.text = widget.query;
       selected.clear();

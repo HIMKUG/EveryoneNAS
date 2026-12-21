@@ -72,7 +72,7 @@ class _Panel extends State<PluginPanel> {
             const Text(
                 '导入 JSON 清单后，应用在本机开启临时接口。插件独立运行，只能访问你选中的文件。标签建议需要确认，不自动运行第三方程序。'),
             const SizedBox(height: 18),
-            FilledButton.icon(
+            OutlinedButton.icon(
                 onPressed: add,
                 icon: const Icon(Icons.extension_outlined),
                 label: const Text('导入插件清单')),

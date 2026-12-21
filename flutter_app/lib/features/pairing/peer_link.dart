@@ -186,7 +186,7 @@ class _PeerLinkState extends State<PeerLinkPanel> {
                     icon: const Icon(Icons.link_off),
                     label: const Text('关闭通道'))
               else if (Platform.isWindows) ...[
-                FilledButton.icon(
+                OutlinedButton.icon(
                     onPressed: s.busy ? null : () => s.start(widget.bridge),
                     icon: const Icon(Icons.add_link),
                     label: const Text('生成临时邀请')),
@@ -211,7 +211,7 @@ class _PeerLinkState extends State<PeerLinkPanel> {
                               }
                             }))),
                 const SizedBox(height: 12),
-                FilledButton(
+                OutlinedButton(
                     onPressed: s.busy
                         ? null
                         : () => s.start(widget.bridge, code: code.text),

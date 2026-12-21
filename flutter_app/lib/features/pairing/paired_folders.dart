@@ -190,8 +190,7 @@ class _PeerFoldersState extends State<_PeerFolders> {
         const SizedBox(height: 8),
         Wrap(spacing: 8, runSpacing: 8, children: [
           button(model['grant'] == null ? '授权本机目录' : '更换目录',
-              () => _select('grant'),
-              primary: model['grant'] == null),
+              () => _select('grant')),
           if (model['grant'] != null)
             button('收回授权', () async {
               if (await _confirm('收回授权？', '停止对端的后续访问，保留已同步的文件。')) {
@@ -209,8 +208,8 @@ class _PeerFoldersState extends State<_PeerFolders> {
         ],
         const SizedBox(height: 8),
         Wrap(spacing: 8, runSpacing: 8, children: [
-          if (!linked) button('连接已授权目录', () => _select('link'), primary: true),
-          if (linked) button('立即同步', () => _run('sync'), primary: true),
+          if (!linked) button('连接已授权目录', () => _select('link')),
+          if (linked) button('立即同步', () => _run('sync')),
           if (linked)
             button('停止同步', () async {
               if (await _confirm('停止同步？', '停止此任务，保留两端已有文件。')) {

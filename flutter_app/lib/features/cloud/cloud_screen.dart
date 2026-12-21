@@ -524,7 +524,7 @@ class _CloudScreenState extends State<CloudScreen> {
             const Text(
                 '没有检测到 rclone。请使用带有 tools 目录的 Windows 版本，或选择已安装的 rclone.exe。'),
             commands([
-              action('选择程序', Icons.folder_open, locate, primary: true),
+              action('选择程序', Icons.folder_open, locate),
               action('重新检测', Icons.refresh, discover)
             ])
           ] else ...[
@@ -533,7 +533,7 @@ class _CloudScreenState extends State<CloudScreen> {
                 style: theme.bodyMedium),
             commands([
               action('添加文件夹连接', Icons.add_box_outlined, addLocal,
-                  primary: true, enabled: !settingUp),
+                  enabled: !settingUp),
               action('快速连接 WebDAV', Icons.link, webDav),
               action(settingUp ? '正在配置…' : '配置云盘', Icons.cloud_outlined, setup,
                   enabled: !settingUp)
@@ -580,7 +580,7 @@ class _CloudScreenState extends State<CloudScreen> {
             ])),
         commands([
           action('上传文件', Icons.upload_file_outlined, () => upload(false),
-              primary: true, enabled: !loading),
+              enabled: !loading),
           action('上传目录', Icons.drive_folder_upload_outlined, () => upload(true),
               enabled: !loading),
           action('新建目录', Icons.create_new_folder_outlined, createFolder,

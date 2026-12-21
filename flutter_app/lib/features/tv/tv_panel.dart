@@ -257,7 +257,7 @@ class _TvPanelState extends State<TvPanel> {
                             list.any((e) => subtitleLanguage(e, t) != null));
                         await c
                             .start([...list, ...companions], address: address);
-                      }, main: true),
+                      },),
                     OutlinedButton.icon(
                         onPressed: widget.onAdd,
                         icon: const Icon(Icons.folder_open),
@@ -274,8 +274,7 @@ class _TvPanelState extends State<TvPanel> {
                           style: theme.textTheme.headlineMedium
                               ?.copyWith(letterSpacing: 6)),
                       group([
-                        btn('号码一致，允许连接', Icons.check, () => c.selectWeb(g),
-                            main: true),
+                        btn('号码一致，允许连接', Icons.check, () => c.selectWeb(g)),
                         btn('拒绝', Icons.close, () async => s.revoke(g))
                       ])
                     ]
@@ -335,8 +334,7 @@ class _TvPanelState extends State<TvPanel> {
                           '${current['playing'] == true ? "播放中" : "已暂停"} · ${s.items[current["index"]].title}'),
                     const SizedBox(height: 10),
                     group([
-                      btn('播放所选', Icons.cast, () => c.play(c.selected!),
-                          main: true),
+                      btn('播放所选', Icons.cast, () => c.play(c.selected!)),
                       for (final (op, name, icon) in [
                         ('prev', '上一项', Icons.skip_previous),
                         ('play', '播放', Icons.play_arrow),

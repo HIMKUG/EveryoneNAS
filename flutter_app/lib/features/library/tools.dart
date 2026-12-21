@@ -667,9 +667,9 @@ extension _LibraryTools on _LibraryScreenState {
           bar([
             action('添加成员', Icons.person_add_alt, addMember),
             action('分享文件或相册', Icons.ios_share, () async {
-              jump(0);
+              selectSection(0);
               report('勾选文件，选择「操作 → 家庭分享」即可生成链接');
-            }, primary: true),
+            }),
             action('创建投递箱', Icons.inbox_outlined, () => share([], inbox: true))
           ]),
           const Text('访客只能访问指定内容。应用退出或撤销后链接失效，已下载的副本无法收回。'),
@@ -699,7 +699,7 @@ extension _LibraryTools on _LibraryScreenState {
         ],
       5 => [
           bar([
-            action('新建同步', Icons.sync, task, primary: true),
+            action('新建同步', Icons.sync, task),
             action('添加下载', Icons.download_outlined, newDownload),
             action('导入 WebDAV', Icons.cloud_download_outlined, dav)
           ]),
@@ -722,7 +722,7 @@ extension _LibraryTools on _LibraryScreenState {
         ],
       7 => [
           bar([
-            action('添加本机或网络目录', Icons.folder_open, addFolder, primary: true),
+            action('添加本机或网络目录', Icons.folder_open, addFolder),
             action('WebDAV', Icons.cloud_outlined, dav),
             action('自检', Icons.monitor_heart_outlined, diagnose),
             if (Platform.isWindows)
@@ -750,7 +750,7 @@ extension _LibraryTools on _LibraryScreenState {
                 subtitle: root,
                 leading: const Icon(Icons.folder_outlined),
                 onTap: () {
-                  jump(0);
+                  selectSection(0);
                   change(() => scope = root);
                 },
                 trailingActions: [
@@ -758,7 +758,7 @@ extension _LibraryTools on _LibraryScreenState {
                       tooltip: '浏览',
                       icon: const Icon(Icons.folder_open),
                       onPressed: () {
-                        jump(0);
+                        selectSection(0);
                         change(() => scope = root);
                       }),
                   IconButton(
