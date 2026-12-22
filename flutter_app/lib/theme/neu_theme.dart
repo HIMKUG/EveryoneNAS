@@ -33,7 +33,7 @@ abstract final class NeuMotion {
   static const Duration pageEnterDuration = Duration(milliseconds: 132);
   static const Duration pageExitDuration = Duration(milliseconds: 84);
   static const Duration modalDuration = Duration(milliseconds: 240);
-  static const Duration revealDuration = Duration(milliseconds: 280);
+  static const Duration revealDuration = Duration(milliseconds: 420);
   static const Duration sheetDuration = Duration(milliseconds: 420);
   static const Duration pulsePeriod = Duration(milliseconds: 1100);
   static const Duration pulseBlend = Duration(milliseconds: 900);

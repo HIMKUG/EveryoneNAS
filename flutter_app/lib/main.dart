@@ -210,6 +210,8 @@ class _LanVaultAppState extends State<LanVaultApp> {
               // lerp light <-> dark produced a visible grey midpoint frame on
               // Windows; ThemeRevealHost now supplies the whole transition.
               themeAnimationDuration: Duration.zero,
+              scrollBehavior:
+                  const MaterialScrollBehavior().copyWith(scrollbars: false),
               home: BrandLanding(
                   target: _showIntro ? _brandTarget : null,
                   launch: _launch,

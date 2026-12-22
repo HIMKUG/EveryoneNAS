@@ -2023,54 +2023,49 @@ class _SkinMarketDialogState extends State<_SkinMarketDialog> {
           const SizedBox(height: 10),
           ConstrainedBox(
             constraints: BoxConstraints(maxHeight: maxListHeight),
-            child: Scrollbar(
+            child: SingleChildScrollView(
               controller: _scrollController,
-              thumbVisibility: true,
-              child: SingleChildScrollView(
-                controller: _scrollController,
-                primary: false,
-                padding: const EdgeInsets.only(right: 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    for (final group in groups) ...<Widget>[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(2, 16, 2, 10),
-                        child: Text(
-                          group.label,
-                          style: Theme.of(context)
-                              .textTheme
-                              .labelMedium
-                              ?.copyWith(color: NeuTheme.of(context).accent),
-                        ),
+              primary: false,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  for (final group in groups) ...<Widget>[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(2, 16, 2, 10),
+                      child: Text(
+                        group.label,
+                        style: Theme.of(context)
+                            .textTheme
+                            .labelMedium
+                            ?.copyWith(color: NeuTheme.of(context).accent),
                       ),
-                      Wrap(
-                        spacing: 14,
-                        runSpacing: 14,
-                        children: <Widget>[
-                          for (final skin in group.skins)
-                            _SkinMarketCard(
-                              skin: skin,
-                              selected: appearance.skinId == skin.id,
-                              onTap: () => widget.onApplyAppearance(
-                                context,
-                                () => appearance.setSkin(skin),
-                              ),
+                    ),
+                    Wrap(
+                      spacing: 14,
+                      runSpacing: 14,
+                      children: <Widget>[
+                        for (final skin in group.skins)
+                          _SkinMarketCard(
+                            skin: skin,
+                            selected: appearance.skinId == skin.id,
+                            onTap: () => widget.onApplyAppearance(
+                              context,
+                              () => appearance.setSkin(skin),
                             ),
-                        ],
-                      ),
-                    ],
-                    if (groups.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Text(
-                          '没有匹配的皮肤，请换一个关键词。',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ),
+                          ),
+                      ],
+                    ),
                   ],
-                ),
+                  if (groups.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        '没有匹配的皮肤，请换一个关键词。',
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                    ),
+                ],
               ),
             ),
           ),
